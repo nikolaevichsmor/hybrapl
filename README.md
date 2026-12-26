@@ -7,7 +7,7 @@ Windows 11 `#![no_std]` Rust WDM driver (`hybrapl.sys`) and CLI (`hybrapl.exe`) 
 1. **MSR 0x610 vs MMIO MCHBAR+0x59A0 power clamps.**
    Intel's PCU enforces `min(MSR 0x610, MMIO MCHBAR+0x59A0)` for package `PL1`/`PL2`. On many laptops, `Intel DTT` (`ipf_cpu.sys`) or the OEM Embedded Controller clamps the MMIO copy (e.g. down to `11 W`, or an inverted `PL2 < PL1` state after AC/DC changes or sleep) while `MSR 0x610` still reads `55 W`. Tools that only write `MSR 0x610` cannot clear that clamp, and `WinRing0`-based tools are blocked by HVCI and the Vulnerable Driver Blocklist.
 
-   `hybrapl.sys` finds `MCHBAR` through `ACPI MCFG` (`00:00.0 + 0x48`), maps only the 4 KiB PCU page (`MCHBAR + 0x5000`) via `MmMapIoSpaceEx(PAGE_READWRITE | PAGE_NOCACHE)`, and checks `MMIO +0x5938` against `MSR 0x606` before touching `0x59A0`. All MSR accesses run inside kernel SEH (`__try/__except`), limits stay within `MSR_PKG_POWER_INFO (0x614)` bounds without setting hardware lock bits, and a two-stage `KTIMER` (`+600 ms`, `+2000 ms`) re-checks `MMIO +0x59A0` after AC/DC switches and sleep/Modern Standby wake.
+   `hybrapl.sys` finds `MCHBAR` through `ACPI MCFG` (`00:00.0 + 0x48`) with a validated Intel client `MCHBAR` fallback, maps only the 4 KiB PCU page (`MCHBAR + 0x5000`) via `MmMapIoSpaceEx(PAGE_READWRITE | PAGE_NOCACHE)`, and checks `MMIO +0x5938` against `MSR 0x606` before touching `0x59A0`. All MSR accesses run inside non-leaf kernel SEH frames (`seh_msr.c` built with `/Od` so `#GP` unwinds under VBS preserve caller registers), limits stay within `MSR_PKG_POWER_INFO (0x614)` bounds without setting hardware lock bits, and a finite 7-stage `KTIMER` (`+0.6 s` .. `+90 s`, then `0%` idle polling) re-checks `MMIO +0x59A0` after boot, OEM power daemon startup (`ipfsvc.exe`, `litssvc.exe`, `esif_uf.exe`), AC/DC switches, and sleep/Modern Standby wake.
 
 2. **Process steering at creation time without user-mode polling.**
    Short-lived updaters, helpers, and Chromium/Electron crash handlers often start on P-cores before user-space pollers (`250-1000 ms` intervals) notice them. `hybrapl.sys` registers `PsSetCreateProcessNotifyRoutineEx`, parses NT image paths at `PASSIVE_LEVEL` on the stack, matches rules and inherited parent PIDs with zero heap allocations, and dispatches a bounded `PIO_WORKITEM` (`<= 64` in flight) to apply `ProcessPowerThrottlingState` (`EcoQoS`) and `CPUID.1Ah` E-core affinity masks.
@@ -81,9 +81,25 @@ powershell -ExecutionPolicy Bypass -File scripts\install_driver.ps1 -AutoStart
 powershell -ExecutionPolicy Bypass -File scripts\uninstall_driver.ps1
 ```
 
-## Measurements (`Core i5-1245U`, Windows 11 Build 26300, HVCI enabled)
+## Measurements (`Core i5-1245U`, Windows 11 Build 26100, HVCI enabled)
 
 Tested on a ThinkPad X1 Carbon Gen 10 (`Core i5-1245U`, `2P/4T` mask `0x000F` + `8E` mask `0x0FF0`, `MCHBAR = 0xFEDC0000`, `SKU TDP = 15.0 W`).
+
+Sample output from `hybrapl status` on bare metal (DC battery):
+
+```text
+hybrapl.sys ABI v2 [HARDWARE (Bare-Metal Ring 0)]
+CPU Family/Model : 0x069A (Gen code 12) | Power Source: DC (Battery)
+Capabilities     : Intel=true | MSR_RAPL=true | MMIO_59A0=true | Hybrid_PE=true
+MCHBAR Base      : 0x0000FEDC0000 (PCU RAPL @ +0x59A0, PerfStatus @ +0x58F0)
+Core Masks       : P-Cores = 0x0000000F | E-Cores = 0x00000FF0
+MSR 0x610        : PL1 =  15.00 W | PL2 =  25.00 W | Tau = 28.00 s | Locked = false
+MMIO +0x59A0     : PL1 =  15.00 W | PL2 =  25.00 W | Tau = 28.00 s | Locked = false
+EFFECTIVE LIMIT  : PL1 =  15.00 W | PL2 =  25.00 W  [min(MSR, MMIO)]
+Throttle & Therm : RAPL Throttle = 0 ms | IA32_THERM_STATUS = 0x88302A82 | EC Clamps Repaired = 34
+Process Steerer  : Active Rules = 31 | Auto-BG = true | Inspected = 2740 | Steered = 31 | Dropped = 0
+Boot Registry    : Power Loaded = true | Rules Loaded = true
+```
 
 On initial load (`66 C`, `IA32_THERM_STATUS = 0x88222A82`), `hybrapl status` reported:
 - `MSR 0x610`: `PL1 = 55.00 W | PL2 = 55.00 W | Locked = false`
