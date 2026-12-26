@@ -58,10 +58,14 @@ fn cmd_status() -> Result<(), String> {
         .get_status()
         .map_err(|e| format!("IOCTL_HYBRAPL_GET_STATUS failed: {e}"))?;
 
-    let mode = if (s.capabilities & CAP_SIMULATION) != 0 {
-        "SIMULATION (VM / Test Backend)"
-    } else {
+    let is_sim = (s.capabilities & CAP_SIMULATION) != 0;
+    let rapl_supported = (s.capabilities & CAP_MSR_RAPL) != 0 || is_sim;
+    let mode = if is_sim {
+        "SIMULATION (Guest VM Test Backend)"
+    } else if (s.capabilities & CAP_MSR_RAPL) != 0 {
         "HARDWARE (Bare-Metal Ring 0)"
+    } else {
+        "STEERER-ONLY (RAPL unavailable on this CPU)"
     };
     println!("hybrapl.sys ABI v{} [{}]", s.abi_version, mode);
     println!(
@@ -91,44 +95,56 @@ fn cmd_status() -> Result<(), String> {
         "Core Masks       : P-Cores = 0x{:08X} | E-Cores = 0x{:08X}",
         s.pcore_mask, s.ecore_mask
     );
-    println!(
-        "SKU Power Bounds : TDP = {:.2} W | Min = {:.2} W | Max = {:.2} W",
-        s.sku_tdp_mw as f64 / 1000.0,
-        s.sku_min_mw as f64 / 1000.0,
-        s.sku_max_mw as f64 / 1000.0
-    );
-    println!(
-        "MSR 0x610        : PL1 = {:6.2} W | PL2 = {:6.2} W | Tau = {:5.2} s | Locked = {}",
-        s.msr_pl1_mw as f64 / 1000.0,
-        s.msr_pl2_mw as f64 / 1000.0,
-        s.msr_tau_ms as f64 / 1000.0,
-        s.msr_locked != 0
-    );
-    if (s.capabilities & CAP_MMIO_RAPL) != 0 || (s.capabilities & CAP_SIMULATION) != 0 {
+    if rapl_supported {
         println!(
-            "MMIO +0x59A0     : PL1 = {:6.2} W | PL2 = {:6.2} W | Tau = {:5.2} s | Locked = {}",
-            s.mmio_pl1_mw as f64 / 1000.0,
-            s.mmio_pl2_mw as f64 / 1000.0,
-            s.mmio_tau_ms as f64 / 1000.0,
-            s.mmio_locked != 0
+            "SKU Power Bounds : TDP = {:.2} W | Min = {:.2} W | Max = {:.2} W",
+            s.sku_tdp_mw as f64 / 1000.0,
+            s.sku_min_mw as f64 / 1000.0,
+            s.sku_max_mw as f64 / 1000.0
         );
-    }
-    println!(
-        "EFFECTIVE LIMIT  : PL1 = {:6.2} W | PL2 = {:6.2} W  [min(MSR, MMIO)]",
-        s.effective_pl1_mw as f64 / 1000.0,
-        s.effective_pl2_mw as f64 / 1000.0
-    );
-    if s.mmio_pl1_mw > 0 && s.mmio_pl1_mw < s.msr_pl1_mw {
         println!(
-            "  [!] Split-Brain Detected: MMIO 0x59A0 ({:.2} W) is clamping below MSR 0x610 ({:.2} W)!",
-            s.mmio_pl1_mw as f64 / 1000.0,
-            s.msr_pl1_mw as f64 / 1000.0
+            "MSR 0x610        : PL1 = {:6.2} W | PL2 = {:6.2} W | Tau = {:5.2} s | Locked = {}",
+            s.msr_pl1_mw as f64 / 1000.0,
+            s.msr_pl2_mw as f64 / 1000.0,
+            s.msr_tau_ms as f64 / 1000.0,
+            s.msr_locked != 0
         );
+        if (s.capabilities & CAP_MMIO_RAPL) != 0 || is_sim {
+            println!(
+                "MMIO +0x59A0     : PL1 = {:6.2} W | PL2 = {:6.2} W | Tau = {:5.2} s | Locked = {}",
+                s.mmio_pl1_mw as f64 / 1000.0,
+                s.mmio_pl2_mw as f64 / 1000.0,
+                s.mmio_tau_ms as f64 / 1000.0,
+                s.mmio_locked != 0
+            );
+        }
+        println!(
+            "EFFECTIVE LIMIT  : PL1 = {:6.2} W | PL2 = {:6.2} W  [min(MSR, MMIO)]",
+            s.effective_pl1_mw as f64 / 1000.0,
+            s.effective_pl2_mw as f64 / 1000.0
+        );
+        if s.mmio_pl1_mw > 0 && s.mmio_pl1_mw < s.msr_pl1_mw {
+            println!(
+                "  [!] Split-Brain Detected: MMIO 0x59A0 ({:.2} W) is clamping below MSR 0x610 ({:.2} W)!",
+                s.mmio_pl1_mw as f64 / 1000.0,
+                s.msr_pl1_mw as f64 / 1000.0
+            );
+        }
+        println!(
+            "Throttle & Therm : RAPL Throttle = {} ms | IA32_THERM_STATUS = 0x{:08X} | EC Clamps Repaired = {}",
+            s.rapl_throttle_ms, s.thermal_status_raw, s.ec_clamps_repaired
+        );
+    } else {
+        println!(
+            "Dual-RAPL        : Disabled (unsupported or blocked on this CPU; Process Steerer active)"
+        );
+        if s.thermal_status_raw != 0 {
+            println!(
+                "Thermal Status   : IA32_THERM_STATUS = 0x{:08X}",
+                s.thermal_status_raw
+            );
+        }
     }
-    println!(
-        "Throttle & Therm : RAPL Throttle = {} ms | IA32_THERM_STATUS = 0x{:08X} | EC Clamps Repaired = {}",
-        s.rapl_throttle_ms, s.thermal_status_raw, s.ec_clamps_repaired
-    );
     println!(
         "Process Steerer  : Active Rules = {} | Auto-BG = {} | Inspected = {} | Steered = {} | Dropped = {}",
         s.active_rule_count,
@@ -184,14 +200,21 @@ fn cmd_power(args: &[String]) -> Result<(), String> {
     let client = DriverClient::open(true)
         .map_err(|e| format!("failed to open \\\\.\\HybRapl with Administrator rights: {e}"))?;
 
+    let cur_status = client
+        .get_status()
+        .map_err(|e| format!("IOCTL_HYBRAPL_GET_STATUS failed: {e}"))?;
+    if (cur_status.capabilities & (CAP_MSR_RAPL | CAP_SIMULATION)) == 0 {
+        return Err(
+            "RAPL power control is unavailable on this CPU (driver is running in Steerer-only mode)"
+                .to_string(),
+        );
+    }
+
     let req = if auto_mode {
-        let cur = client
-            .get_status()
-            .map_err(|e| format!("IOCTL_HYBRAPL_GET_STATUS failed: {e}"))?;
         let bounds = SkuPowerBounds {
-            tdp_mw: cur.sku_tdp_mw,
-            min_mw: cur.sku_min_mw,
-            max_mw: cur.sku_max_mw,
+            tdp_mw: cur_status.sku_tdp_mw,
+            min_mw: cur_status.sku_min_mw,
+            max_mw: cur_status.sku_max_mw,
         };
         let p = compute_auto_power_profile(bounds, tau_ms, sync_mmio != 0);
         println!(
@@ -521,24 +544,42 @@ fn cmd_apply(args: &[String]) -> Result<(), String> {
         cfg.auto_bg_heuristics
     );
 
-    let power_pair = cfg.build_power_profile(&init_status);
-    let post_power = client
-        .set_power_profile(&power_pair)
-        .map_err(|e| format!("IOCTL_HYBRAPL_SET_POWER_PROFILE failed: {e}"))?;
-    println!(
-        "Dual-RAPL Policy : mode={} | AC={:.2}/{:.2} W | DC={:.2}/{:.2} W -> Active Effective={:.2}/{:.2} W",
-        if cfg.auto_power { "auto (TDP)" } else { "manual" },
-        power_pair.ac.pl1_mw as f64 / 1000.0,
-        power_pair.ac.pl2_mw as f64 / 1000.0,
-        power_pair.dc.pl1_mw as f64 / 1000.0,
-        power_pair.dc.pl2_mw as f64 / 1000.0,
-        post_power.effective_pl1_mw as f64 / 1000.0,
-        post_power.effective_pl2_mw as f64 / 1000.0
-    );
+    let rapl_supported = (init_status.capabilities & (CAP_MSR_RAPL | CAP_SIMULATION)) != 0;
+    let mut live_status = init_status;
+    let mut persisted_power: Option<PowerProfilePair> = None;
+
+    if rapl_supported {
+        let power_pair = cfg.build_power_profile(&init_status);
+        match client.set_power_profile(&power_pair) {
+            Ok(post_power) => {
+                println!(
+                    "Dual-RAPL Policy : mode={} | AC={:.2}/{:.2} W | DC={:.2}/{:.2} W -> Active Effective={:.2}/{:.2} W",
+                    if cfg.auto_power { "auto (TDP)" } else { "manual" },
+                    power_pair.ac.pl1_mw as f64 / 1000.0,
+                    power_pair.ac.pl2_mw as f64 / 1000.0,
+                    power_pair.dc.pl1_mw as f64 / 1000.0,
+                    power_pair.dc.pl2_mw as f64 / 1000.0,
+                    post_power.effective_pl1_mw as f64 / 1000.0,
+                    post_power.effective_pl2_mw as f64 / 1000.0
+                );
+                live_status = post_power;
+                persisted_power = Some(power_pair);
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: Dual-RAPL limits rejected ({e}); BIOS may have locked MSR/MMIO, continuing with Process Steerer"
+                );
+            }
+        }
+    } else {
+        println!(
+            "Dual-RAPL Policy : skipped (RAPL unavailable on this CPU, running in Steerer-only mode)"
+        );
+    }
 
     if cfg.apply_existing && !override_no_existing {
-        let on_ac = post_power.on_ac_power != 0;
-        match apply_rules_to_existing_processes(&rules, post_power.ecore_mask, on_ac) {
+        let on_ac = live_status.on_ac_power != 0;
+        match apply_rules_to_existing_processes(&rules, live_status.ecore_mask, on_ac) {
             Ok(sum) => {
                 println!(
                     "Live Processes   : scanned {} running -> steered {} background processes ({} system-protected skipped)",
@@ -564,7 +605,11 @@ fn cmd_apply(args: &[String]) -> Result<(), String> {
     }
 
     if persist {
-        persist_to_driver_registry(cfg.auto_power, &power_pair, &rules)?;
+        persist_to_driver_registry(
+            cfg.auto_power && persisted_power.is_some(),
+            persisted_power.as_ref(),
+            &rules,
+        )?;
         println!(
             "Boot Persistence : saved to HKLM\\SYSTEM\\CurrentControlSet\\Services\\hybrapl\\Parameters (loaded automatically by DriverEntry)."
         );

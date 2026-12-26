@@ -19,13 +19,14 @@ use hybrapl_core::rapl::{compute_auto_power_profile, SkuPowerBounds};
 
 pub const DEFAULT_CONFIG_PATH: &str = "hybrapl.toml";
 
-pub const DEFAULT_HYBRAPL_TOML: &str = r#"# hybrapl user configuration — Intel Dual-RAPL & Hybrid P/E-Core Quarantine
+pub const DEFAULT_HYBRAPL_TOML: &str = r#"# hybrapl configuration (Intel Dual-RAPL & Hybrid P/E-core quarantine)
 # Edit freely and apply with:  hybrapl apply --persist
 
 [power]
-# "auto" scales safely from silicon TDP (MSR 0x614) on any Intel CPU:
-#   DC (Battery) : PL1 = min(1.00 * TDP, 28 W), PL2 = min(1.65 * DC_PL1, 45 W)
-#   AC (Charger) : PL1 = min(1.85 * TDP, SKU_Max), PL2 = min(3.00 * TDP, SKU_Max)
+# "auto" scales safely from silicon TDP (MSR 0x614) on supported Intel client CPUs:
+#   DC (Battery)       : PL1 = min(1.00 * TDP, 28 W), PL2 = min(1.65 * DC_PL1, 45 W)
+#   AC (Mobile <=55W)  : PL1 = min(1.85 * TDP, SKU_Max), PL2 = min(3.00 * TDP, SKU_Max)
+#   AC (Desktop >=65W) : PL1 = min(1.25 * TDP, SKU_Max), PL2 = min(2.05 * TDP, SKU_Max)
 # Switch mode = "manual" to enforce explicit ac_watts / dc_watts below.
 mode = "auto"
 ac_watts = "28/45"
@@ -55,8 +56,7 @@ always_ecores = [
     "Widgets.exe",
     "PhoneExperienceHost.exe",
     "GameBarPresenceWriter.exe",
-    "boinc.exe",
-    "boincmgr.exe",
+    # Add extra background executables here if needed
 ]
 
 # Tray messengers & launchers pinned to E-cores on DC battery (+ child WebView/Electron trees),
@@ -669,6 +669,8 @@ extern "system" {
         cb_data: u32,
     ) -> i32;
 
+    fn RegDeleteValueW(h_key: Handle, lp_value_name: *const u16) -> i32;
+
     fn RegCloseKey(h_key: Handle) -> i32;
 }
 
@@ -680,7 +682,7 @@ fn wide_nul(s: &str) -> Vec<u16> {
 
 pub fn persist_to_driver_registry(
     auto_power: bool,
-    pair: &PowerProfilePair,
+    pair: Option<&PowerProfilePair>,
     rules: &SteerRuleTable,
 ) -> Result<(), String> {
     let subkey = wide_nul(r"SYSTEM\CurrentControlSet\Services\hybrapl\Parameters");
@@ -717,15 +719,21 @@ pub fn persist_to_driver_registry(
         )
     };
 
-    let st_pwr = unsafe {
-        RegSetValueExW(
-            hkey,
-            wide_nul("PowerProfile").as_ptr(),
-            0,
-            REG_BINARY,
-            (pair as *const PowerProfilePair).cast::<u8>(),
-            size_of::<PowerProfilePair>() as u32,
-        )
+    let st_pwr = if let Some(p) = pair {
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                wide_nul("PowerProfile").as_ptr(),
+                0,
+                REG_BINARY,
+                (p as *const PowerProfilePair).cast::<u8>(),
+                size_of::<PowerProfilePair>() as u32,
+            )
+        }
+    } else {
+        // Clear any stale PowerProfile when running in Steerer-only / BIOS-locked mode
+        let _ = unsafe { RegDeleteValueW(hkey, wide_nul("PowerProfile").as_ptr()) };
+        0
     };
 
     let st_rules = unsafe {
@@ -749,4 +757,22 @@ pub fn persist_to_driver_registry(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_toml_parses_and_builds_valid_rule_table() {
+        let cfg = parse_hybrapl_toml(DEFAULT_HYBRAPL_TOML).unwrap();
+        assert!(cfg.auto_power);
+        assert!(cfg.auto_bg_heuristics);
+        assert!(!cfg.always_ecores.is_empty());
+
+        let tbl = cfg.build_rule_table().unwrap();
+        assert!(tbl.rule_count > 10);
+        assert!((tbl.rule_count as usize) <= MAX_STEER_RULES);
+        assert_ne!(tbl.global_flags & STEER_GLOBAL_AUTO_BG_HEURISTICS, 0);
+    }
 }

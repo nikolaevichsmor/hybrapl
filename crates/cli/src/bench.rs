@@ -107,8 +107,12 @@ pub struct BenchReport {
     pub kernel_processes_steered_delta: u64,
 }
 
-/// Discovers `(pcore_mask, ecore_mask)` from Windows `GetSystemCpuSetInformation`
-/// (`EfficiencyClass > 0` => P-core, `EfficiencyClass == 0` => E-core on hybrid systems).
+/// Discovers `(pcore_mask, ecore_mask)` for Processor Group 0 from Windows
+/// `GetSystemCpuSetInformation`.
+///
+/// Correctly handles 2-tier (Alder/Raptor Lake: P=1, E=0) AND 3-tier Core Ultra
+/// topologies (Meteor/Arrow/Lunar Lake: P=2, E=1, LP-E=0) by treating only the
+/// highest `EfficiencyClass` as P-cores and all lower classes as E/LP-E cores.
 pub fn detect_os_pe_masks() -> (u64, u64) {
     let mut len = 0u32;
     unsafe {
@@ -123,8 +127,10 @@ pub fn detect_os_pe_masks() -> (u64, u64) {
         return (0xFFFF, 0);
     }
 
-    let mut class0_mask = 0u64;
-    let mut class_hi_mask = 0u64;
+    let mut entries: Vec<(u8, u8)> = Vec::with_capacity(64);
+    let mut min_eff = u8::MAX;
+    let mut max_eff = 0u8;
+
     let mut offset = 0usize;
     while offset + 24 <= (len as usize) {
         let entry_size = u32::from_le_bytes([
@@ -136,22 +142,48 @@ pub fn detect_os_pe_masks() -> (u64, u64) {
         if entry_size == 0 || offset + entry_size > (len as usize) {
             break;
         }
+        let info_type = u32::from_le_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]);
+        let group = u16::from_le_bytes([buf[offset + 12], buf[offset + 13]]);
         let logical_idx = buf[offset + 14];
         let eff_class = buf[offset + 18];
-        if logical_idx < 64 {
-            if eff_class > 0 {
-                class_hi_mask |= 1u64 << logical_idx;
-            } else {
-                class0_mask |= 1u64 << logical_idx;
+
+        if info_type == 0 && group == 0 && logical_idx < 64 {
+            entries.push((logical_idx, eff_class));
+            if eff_class < min_eff {
+                min_eff = eff_class;
+            }
+            if eff_class > max_eff {
+                max_eff = eff_class;
             }
         }
         offset += entry_size;
     }
 
-    if class_hi_mask != 0 && class0_mask != 0 {
-        (class_hi_mask, class0_mask)
+    if entries.is_empty() {
+        return (0xFFFF, 0);
+    }
+
+    let mut p_mask = 0u64;
+    let mut e_mask = 0u64;
+    if max_eff > min_eff {
+        for (lp, eff) in entries {
+            if eff == max_eff {
+                p_mask |= 1u64 << lp;
+            } else {
+                e_mask |= 1u64 << lp;
+            }
+        }
+        (p_mask, e_mask)
     } else {
-        (class0_mask | class_hi_mask, 0)
+        for (lp, _) in entries {
+            p_mask |= 1u64 << lp;
+        }
+        (p_mask, 0)
     }
 }
 

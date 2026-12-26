@@ -21,7 +21,7 @@ Write-Output "`n=== 1. INITIAL RING-0 HARDWARE STATUS ==="
 
 Write-Output "`n=== 2. CONFIGURING RING-0 E-CORE QUARANTINE & DUAL-RAPL ==="
 & $cli rule clear
-& $cli rule add hybrapl-bg-worker.exe Discord.exe OneDrive.exe boincmgr.exe --ecoqos --always-ecores --inherit
+& $cli rule add hybrapl-bg-worker.exe Discord.exe OneDrive.exe --ecoqos --always-ecores --inherit
 & $cli power --ac $AcWatts --dc $DcWatts --tau 28
 
 Write-Output "`n=== 3. RUNNING AFTER BENCHMARK & A/B COMPARISON ==="
