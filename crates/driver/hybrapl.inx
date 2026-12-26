@@ -1,0 +1,57 @@
+;/*++
+;
+; Module Name:
+;    hybrapl.inx
+;
+; Abstract:
+;    INF installation template for hybrapl.sys (Intel Dual-RAPL Arbiter & Hybrid P/E Steerer)
+;
+;--*/
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/26/2026,0.1.0.0
+CatalogFile = hybrapl.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+hybrapl.sys = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NT$ARCH$.10.0...16299
+
+[Standard.NT$ARCH$.10.0...16299]
+%DeviceDesc% = HybRapl_Device, Root\HybRapl
+
+[HybRapl_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+hybrapl.sys
+
+[HybRapl_Device.NT.Services]
+AddService = hybrapl,%SPSVCINST_ASSOCSERVICE%, HybRapl_Service_Inst
+
+[HybRapl_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\hybrapl.sys
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderString         = "hybrapl Open Source Project"
+StdMfg                 = "(Standard system devices)"
+DiskName               = "hybrapl Installation Disk"
+DeviceDesc             = "hybrapl Dual-RAPL & Hybrid P/E-Core Kernel Arbiter"
+ServiceDesc            = "hybrapl Kernel Driver"

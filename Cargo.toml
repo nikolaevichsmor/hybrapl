@@ -2,6 +2,7 @@
 members = [
     "crates/abi",
     "crates/core",
+    "crates/driver",
 ]
 default-members = [
     "crates/abi",
@@ -13,6 +14,9 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+[workspace.metadata.wdk.driver-model]
+driver-type = "WDM"
 
 [profile.release]
 panic = "abort"

@@ -1,0 +1,30 @@
+[package]
+name = "hybrapl-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows WDM kernel driver for Intel Dual-RAPL sync and hybrid P/E-core steering"
+
+[package.metadata.wdk]
+
+[package.metadata.wdk.driver-model]
+driver-type = "WDM"
+
+[lib]
+name = "hybrapl_drv"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+hybrapl-abi = { path = "../abi" }
+hybrapl-core = { path = "../core" }
+wdk = "0.5.0"
+wdk-alloc = "0.4.2"
+wdk-panic = "0.5.0"
+wdk-sys = "0.5.2"
+
+[build-dependencies]
+wdk-build = "0.6.0"

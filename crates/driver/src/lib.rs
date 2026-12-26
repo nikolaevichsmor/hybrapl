@@ -1,0 +1,673 @@
+#![no_std]
+
+//! WDM entry points, IOCTL dispatch, AC/DC callback, and delayed EC settle timer.
+
+extern crate alloc;
+extern crate wdk_panic;
+
+mod ffi;
+mod hw;
+mod steer;
+mod topology;
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::mem::{size_of, MaybeUninit};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+
+use hybrapl_abi::{
+    HybRaplStatus, PowerProfilePair, SteerRuleTable, ABI_VERSION, BOOT_CFG_POWER_LOADED,
+    BOOT_CFG_RULES_LOADED, DOS_DEVICE_NAME_UTF16, FILE_DEVICE_HYBRAPL, IOCTL_HYBRAPL_GET_STATUS,
+    IOCTL_HYBRAPL_GET_STEER_RULES, IOCTL_HYBRAPL_RESTORE_BOOT_POWER,
+    IOCTL_HYBRAPL_SET_POWER_PROFILE, IOCTL_HYBRAPL_SET_STEER_RULES, NT_DEVICE_NAME_UTF16,
+};
+use hybrapl_core::rapl::compute_auto_power_profile;
+use wdk_alloc::WdkAllocator;
+use wdk_sys::ntddk::{
+    ExAllocatePool2, ExFreePool, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink,
+    IofCompleteRequest, KeCancelTimer, KeFlushQueuedDpcs, KeInitializeDpc, KeInitializeTimer,
+    KeSetTimer, PoRegisterPowerSettingCallback, PoUnregisterPowerSettingCallback, ZwClose,
+    ZwOpenKey, ZwQueryValueKey,
+};
+use wdk_sys::{
+    DEVICE_OBJECT, DO_BUFFERED_IO, DO_DEVICE_INITIALIZING, DRIVER_OBJECT, GUID, HANDLE, IRP,
+    IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, KDPC, KTIMER, LARGE_INTEGER, NTSTATUS,
+    OBJECT_ATTRIBUTES, PCUNICODE_STRING, PDEVICE_OBJECT, POOL_FLAG_NON_PAGED, UNICODE_STRING,
+};
+
+use crate::ffi::{
+    unicode_from_static_nul, KeyValuePartialInfoHeader, RawObjectAttributes,
+    WdmlibIoCreateDeviceSecure, GUID_ACDC_POWER_SOURCE_CONST, GUID_DEVCLASS_HYBRAPL,
+    KEY_READ_ACCESS, KEY_VALUE_PARTIAL_INFO_CLASS, OBJ_CASE_INSENSITIVE_FLAG,
+    OBJ_KERNEL_HANDLE_FLAG, POOL_TAG_HYBRAPL, REG_BINARY_TYPE, REG_DWORD_TYPE,
+    SDDL_ADMIN_ONLY_UTF16,
+};
+use crate::hw::DualRaplEngine;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
+
+pub static ENGINE: DualRaplEngine = DualRaplEngine::new();
+static POWER_CB_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+struct StaticKernelTimer {
+    timer: UnsafeCell<MaybeUninit<KTIMER>>,
+    dpc: UnsafeCell<MaybeUninit<KDPC>>,
+}
+
+unsafe impl Sync for StaticKernelTimer {}
+
+static EC_SETTLE_TIMER: StaticKernelTimer = StaticKernelTimer {
+    timer: UnsafeCell::new(MaybeUninit::uninit()),
+    dpc: UnsafeCell::new(MaybeUninit::uninit()),
+};
+static TIMER_READY: AtomicBool = AtomicBool::new(false);
+static TIMER_STOPPING: AtomicBool = AtomicBool::new(false);
+static SETTLE_STAGE: AtomicU32 = AtomicU32::new(0);
+
+static SUBKEY_PARAMETERS_UTF16: &[u16] = &[
+    b'\\' as u16,
+    b'P' as u16,
+    b'a' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'm' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b's' as u16,
+];
+static VAL_AUTO_POWER_UTF16: &[u16] = &[
+    b'A' as u16,
+    b'u' as u16,
+    b't' as u16,
+    b'o' as u16,
+    b'P' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    0,
+];
+static VAL_POWER_PROFILE_UTF16: &[u16] = &[
+    b'P' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'P' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b'f' as u16,
+    b'i' as u16,
+    b'l' as u16,
+    b'e' as u16,
+    0,
+];
+static VAL_STEER_RULES_UTF16: &[u16] = &[
+    b'S' as u16,
+    b't' as u16,
+    b'e' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'R' as u16,
+    b'u' as u16,
+    b'l' as u16,
+    b'e' as u16,
+    b's' as u16,
+    0,
+];
+
+fn arm_ec_settle_guard() {
+    if TIMER_STOPPING.load(Ordering::Acquire) || !TIMER_READY.load(Ordering::Acquire) {
+        return;
+    }
+    SETTLE_STAGE.store(1, Ordering::Release);
+    let due = LARGE_INTEGER {
+        QuadPart: -6_000_000, // +600 ms relative (100ns units)
+    };
+    unsafe {
+        let _ = KeSetTimer(
+            EC_SETTLE_TIMER.timer.get().cast::<KTIMER>(),
+            due,
+            EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
+        );
+    }
+}
+
+unsafe extern "C" fn ec_settle_dpc_routine(
+    _dpc: *mut KDPC,
+    _deferred_context: *mut c_void,
+    _system_arg1: *mut c_void,
+    _system_arg2: *mut c_void,
+) {
+    if TIMER_STOPPING.load(Ordering::Acquire) {
+        return;
+    }
+    ENGINE.reapply_active_for_settle();
+
+    if SETTLE_STAGE.swap(0, Ordering::AcqRel) == 1 && !TIMER_STOPPING.load(Ordering::Acquire) {
+        let due = LARGE_INTEGER {
+            QuadPart: -14_000_000, // second check at +2000 ms total, then 0.00% idle forever
+        };
+        unsafe {
+            let _ = KeSetTimer(
+                EC_SETTLE_TIMER.timer.get().cast::<KTIMER>(),
+                due,
+                EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
+            );
+        }
+    }
+}
+
+const STATUS_SUCCESS_NT: NTSTATUS = 0;
+const STATUS_INVALID_DEVICE_REQUEST_NT: NTSTATUS = -1073741808i32; // 0xC0000010
+const STATUS_BUFFER_TOO_SMALL_NT: NTSTATUS = -1073741789i32; // 0xC0000023
+const STATUS_INVALID_PARAMETER_NT: NTSTATUS = -1073741811i32; // 0xC000000D
+const STATUS_INSUFFICIENT_RESOURCES_NT: NTSTATUS = -1073741670i32; // 0xC000009A
+
+#[export_name = "DriverEntry"]
+pub unsafe extern "system" fn driver_entry(
+    driver: &mut DRIVER_OBJECT,
+    registry_path: PCUNICODE_STRING,
+) -> NTSTATUS {
+    let mut dev_name = unicode_from_static_nul(NT_DEVICE_NAME_UTF16);
+    let mut sym_name = unicode_from_static_nul(DOS_DEVICE_NAME_UTF16);
+    let sddl = unicode_from_static_nul(SDDL_ADMIN_ONLY_UTF16);
+
+    let mut device_obj: PDEVICE_OBJECT = null_mut();
+    let st = unsafe {
+        WdmlibIoCreateDeviceSecure(
+            driver,
+            0,
+            &mut dev_name,
+            FILE_DEVICE_HYBRAPL,
+            0,
+            0,
+            &sddl,
+            &GUID_DEVCLASS_HYBRAPL,
+            &mut device_obj,
+        )
+    };
+    if st < 0 || device_obj.is_null() {
+        return st;
+    }
+
+    let sym_st = unsafe { IoCreateSymbolicLink(&mut sym_name, &mut dev_name) };
+    if sym_st < 0 {
+        unsafe {
+            IoDeleteDevice(device_obj);
+        }
+        return sym_st;
+    }
+
+    unsafe {
+        (*device_obj).Flags |= DO_BUFFERED_IO;
+        (*device_obj).Flags &= !DO_DEVICE_INITIALIZING;
+    }
+
+    let topo = topology::discover_cpu_topology();
+    unsafe {
+        ENGINE.init(&topo);
+    }
+
+    let steer_st = unsafe { steer::init_steerer(device_obj) };
+    if steer_st < 0 {
+        unsafe {
+            ENGINE.shutdown();
+            let _ = IoDeleteSymbolicLink(&mut sym_name);
+            IoDeleteDevice(device_obj);
+        }
+        return steer_st;
+    }
+
+    TIMER_STOPPING.store(false, Ordering::Release);
+    SETTLE_STAGE.store(0, Ordering::Release);
+    unsafe {
+        KeInitializeTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
+        KeInitializeDpc(
+            EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
+            Some(ec_settle_dpc_routine),
+            null_mut(),
+        );
+    }
+    TIMER_READY.store(true, Ordering::Release);
+
+    let mut pwr_handle: *mut c_void = null_mut();
+    let pwr_st = unsafe {
+        PoRegisterPowerSettingCallback(
+            device_obj,
+            &GUID_ACDC_POWER_SOURCE_CONST,
+            Some(on_acdc_power_callback),
+            null_mut(),
+            &mut pwr_handle,
+        )
+    };
+    if pwr_st >= 0 && !pwr_handle.is_null() {
+        POWER_CB_HANDLE.store(pwr_handle, Ordering::Release);
+        ENGINE.mark_acdc_callback_registered();
+    }
+
+    unsafe {
+        load_boot_registry_config(registry_path);
+    }
+
+    driver.DriverUnload = Some(driver_unload);
+    driver.MajorFunction[IRP_MJ_CREATE as usize] = Some(dispatch_create_close);
+    driver.MajorFunction[IRP_MJ_CLOSE as usize] = Some(dispatch_create_close);
+    driver.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] = Some(dispatch_device_control);
+
+    STATUS_SUCCESS_NT
+}
+
+unsafe extern "C" fn driver_unload(driver: *mut DRIVER_OBJECT) {
+    TIMER_STOPPING.store(true, Ordering::SeqCst);
+
+    // Unregister power callback before cancelling the timer so it cannot re-arm SETTLE_TIMER,
+    // then flush queued DPCs across all CPUs to avoid bugcheck 0xCE on module unload.
+    let pwr = POWER_CB_HANDLE.swap(null_mut(), Ordering::AcqRel);
+    if !pwr.is_null() {
+        unsafe {
+            let _ = PoUnregisterPowerSettingCallback(pwr);
+        }
+    }
+
+    if TIMER_READY.swap(false, Ordering::AcqRel) {
+        unsafe {
+            let _ = KeCancelTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
+            KeFlushQueuedDpcs();
+        }
+    }
+
+    unsafe {
+        steer::shutdown_steerer();
+        ENGINE.shutdown();
+    }
+
+    let mut sym_name = unicode_from_static_nul(DOS_DEVICE_NAME_UTF16);
+    unsafe {
+        let _ = IoDeleteSymbolicLink(&mut sym_name);
+        if !driver.is_null() && !(*driver).DeviceObject.is_null() {
+            IoDeleteDevice((*driver).DeviceObject);
+        }
+    }
+}
+
+unsafe extern "C" fn on_acdc_power_callback(
+    setting_guid: *const GUID,
+    value: *mut c_void,
+    value_length: u32,
+    _context: *mut c_void,
+) -> NTSTATUS {
+    if !setting_guid.is_null() && !value.is_null() && value_length >= 4 {
+        let condition = unsafe { *(value as *const u32) };
+        // SYSTEM_POWER_CONDITION: 0 == PoAc (AC plugged in), 1 == PoDc (Battery)
+        let is_ac = condition == 0;
+        ENGINE.on_power_source_change(is_ac);
+        arm_ec_settle_guard();
+    }
+    STATUS_SUCCESS_NT
+}
+
+unsafe extern "C" fn dispatch_create_close(_device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+    unsafe {
+        (*irp).IoStatus.__bindgen_anon_1.Status = STATUS_SUCCESS_NT;
+        (*irp).IoStatus.Information = 0;
+        IofCompleteRequest(irp, 0);
+    }
+    STATUS_SUCCESS_NT
+}
+
+#[inline]
+unsafe fn current_irp_stack_location(irp: *mut IRP) -> *mut wdk_sys::IO_STACK_LOCATION {
+    unsafe {
+        (*irp)
+            .Tail
+            .Overlay
+            .__bindgen_anon_2
+            .__bindgen_anon_1
+            .CurrentStackLocation
+    }
+}
+
+unsafe extern "C" fn dispatch_device_control(
+    _device: *mut DEVICE_OBJECT,
+    irp: *mut IRP,
+) -> NTSTATUS {
+    let stack = unsafe { current_irp_stack_location(irp) };
+    if stack.is_null() {
+        unsafe {
+            (*irp).IoStatus.__bindgen_anon_1.Status = STATUS_INVALID_PARAMETER_NT;
+            (*irp).IoStatus.Information = 0;
+            IofCompleteRequest(irp, 0);
+        }
+        return STATUS_INVALID_PARAMETER_NT;
+    }
+
+    let dic = unsafe { &(*stack).Parameters.DeviceIoControl };
+    let code = dic.IoControlCode;
+    let in_len = dic.InputBufferLength as usize;
+    let out_len = dic.OutputBufferLength as usize;
+    let sys_buf = unsafe { (*irp).AssociatedIrp.SystemBuffer };
+
+    let mut status: NTSTATUS = STATUS_SUCCESS_NT;
+    let mut info: usize = 0;
+
+    match code {
+        IOCTL_HYBRAPL_GET_STATUS => {
+            if out_len < size_of::<HybRaplStatus>() || sys_buf.is_null() {
+                status = STATUS_BUFFER_TOO_SMALL_NT;
+            } else {
+                let snap = current_status_snapshot();
+                unsafe {
+                    core::ptr::write_unaligned(sys_buf.cast::<HybRaplStatus>(), snap);
+                }
+                info = size_of::<HybRaplStatus>();
+            }
+        }
+        IOCTL_HYBRAPL_SET_POWER_PROFILE => {
+            if in_len < size_of::<PowerProfilePair>()
+                || out_len < size_of::<HybRaplStatus>()
+                || sys_buf.is_null()
+            {
+                status = STATUS_BUFFER_TOO_SMALL_NT;
+            } else {
+                let req = unsafe { core::ptr::read_unaligned(sys_buf.cast::<PowerProfilePair>()) };
+                status = ENGINE.apply_profile_pair(&req);
+                if status >= 0 {
+                    arm_ec_settle_guard();
+                    let snap = current_status_snapshot();
+                    unsafe {
+                        core::ptr::write_unaligned(sys_buf.cast::<HybRaplStatus>(), snap);
+                    }
+                    info = size_of::<HybRaplStatus>();
+                }
+            }
+        }
+        IOCTL_HYBRAPL_RESTORE_BOOT_POWER => {
+            if out_len < size_of::<HybRaplStatus>() || sys_buf.is_null() {
+                status = STATUS_BUFFER_TOO_SMALL_NT;
+            } else {
+                SETTLE_STAGE.store(0, Ordering::Release);
+                if TIMER_READY.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = KeCancelTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
+                    }
+                }
+                ENGINE.restore_boot_snapshot();
+                let snap = current_status_snapshot();
+                unsafe {
+                    core::ptr::write_unaligned(sys_buf.cast::<HybRaplStatus>(), snap);
+                }
+                info = size_of::<HybRaplStatus>();
+            }
+        }
+        IOCTL_HYBRAPL_SET_STEER_RULES => {
+            if in_len < size_of::<SteerRuleTable>() || sys_buf.is_null() {
+                status = STATUS_BUFFER_TOO_SMALL_NT;
+            } else {
+                // Heap-allocate temporary copy (~3 KB) in NonPagedPoolNx to keep kernel stack < 1 KB!
+                let tmp = unsafe {
+                    ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED,
+                        size_of::<SteerRuleTable>() as u64,
+                        POOL_TAG_HYBRAPL,
+                    ) as *mut SteerRuleTable
+                };
+                if tmp.is_null() {
+                    status = STATUS_INSUFFICIENT_RESOURCES_NT;
+                } else {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            sys_buf.cast::<u8>(),
+                            tmp.cast::<u8>(),
+                            size_of::<SteerRuleTable>(),
+                        );
+                    }
+                    let res = unsafe { steer::set_rules(&*tmp) };
+                    unsafe {
+                        ExFreePool(tmp.cast::<c_void>());
+                    }
+                    if res.is_err() {
+                        status = STATUS_INVALID_PARAMETER_NT;
+                    }
+                }
+            }
+        }
+        IOCTL_HYBRAPL_GET_STEER_RULES => {
+            if out_len < size_of::<SteerRuleTable>() || sys_buf.is_null() {
+                status = STATUS_BUFFER_TOO_SMALL_NT;
+            } else {
+                let tmp = unsafe {
+                    ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED,
+                        size_of::<SteerRuleTable>() as u64,
+                        POOL_TAG_HYBRAPL,
+                    ) as *mut SteerRuleTable
+                };
+                if tmp.is_null() {
+                    status = STATUS_INSUFFICIENT_RESOURCES_NT;
+                } else {
+                    unsafe {
+                        core::ptr::write_bytes(tmp.cast::<u8>(), 0, size_of::<SteerRuleTable>());
+                        steer::get_rules(&mut *tmp);
+                        core::ptr::copy_nonoverlapping(
+                            tmp.cast::<u8>(),
+                            sys_buf.cast::<u8>(),
+                            size_of::<SteerRuleTable>(),
+                        );
+                        ExFreePool(tmp.cast::<c_void>());
+                    }
+                    info = size_of::<SteerRuleTable>();
+                }
+            }
+        }
+        _ => {
+            status = STATUS_INVALID_DEVICE_REQUEST_NT;
+        }
+    }
+
+    unsafe {
+        (*irp).IoStatus.__bindgen_anon_1.Status = status;
+        (*irp).IoStatus.Information = info as u64;
+        IofCompleteRequest(irp, 0);
+    }
+    status
+}
+
+fn current_status_snapshot() -> HybRaplStatus {
+    ENGINE.snapshot_status(
+        steer::active_rule_count(),
+        steer::is_auto_bg_enabled(),
+        steer::PROCESSES_INSPECTED.load(Ordering::Relaxed),
+        steer::PROCESSES_STEERED.load(Ordering::Relaxed),
+        steer::WORKITEMS_DROPPED.load(Ordering::Relaxed),
+    )
+}
+
+unsafe fn load_boot_registry_config(registry_path: PCUNICODE_STRING) {
+    if registry_path.is_null() {
+        return;
+    }
+    let reg = unsafe { &*registry_path };
+    if reg.Buffer.is_null() || reg.Length < 2 || reg.Length > 1024 {
+        return;
+    }
+
+    let base_u16_len = (reg.Length as usize) / 2;
+    let total_u16_len = base_u16_len + SUBKEY_PARAMETERS_UTF16.len();
+    let total_bytes = total_u16_len * 2;
+
+    let path_buf = unsafe {
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, total_bytes as u64, POOL_TAG_HYBRAPL) as *mut u16
+    };
+    if path_buf.is_null() {
+        return;
+    }
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(reg.Buffer, path_buf, base_u16_len);
+        core::ptr::copy_nonoverlapping(
+            SUBKEY_PARAMETERS_UTF16.as_ptr(),
+            path_buf.add(base_u16_len),
+            SUBKEY_PARAMETERS_UTF16.len(),
+        );
+    }
+
+    let mut params_ustr = UNICODE_STRING {
+        Length: total_bytes as u16,
+        MaximumLength: total_bytes as u16,
+        Buffer: path_buf,
+    };
+
+    let mut oa = RawObjectAttributes {
+        length: size_of::<RawObjectAttributes>() as u32,
+        _pad0: 0,
+        root_directory: null_mut(),
+        object_name: &mut params_ustr,
+        attributes: OBJ_CASE_INSENSITIVE_FLAG | OBJ_KERNEL_HANDLE_FLAG,
+        _pad1: 0,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+
+    let mut key_handle: HANDLE = null_mut();
+    let open_st = unsafe {
+        ZwOpenKey(
+            &mut key_handle,
+            KEY_READ_ACCESS,
+            (&mut oa as *mut RawObjectAttributes).cast::<OBJECT_ATTRIBUTES>(),
+        )
+    };
+    unsafe {
+        ExFreePool(path_buf.cast::<c_void>());
+    }
+    if open_st < 0 || key_handle.is_null() {
+        return;
+    }
+
+    let max_buf_len = 32 + size_of::<SteerRuleTable>();
+    let val_buf = unsafe {
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, max_buf_len as u64, POOL_TAG_HYBRAPL) as *mut u8
+    };
+    if val_buf.is_null() {
+        unsafe {
+            let _ = ZwClose(key_handle);
+        }
+        return;
+    }
+
+    let mut loaded_mask = 0u8;
+
+    // 1. Check `PowerProfile` (REG_BINARY) or fallback `AutoPower` (REG_DWORD == 1)
+    let mut pwr_name = unicode_from_static_nul(VAL_POWER_PROFILE_UTF16);
+    let mut res_len = 0u32;
+    let st_pwr = unsafe {
+        ZwQueryValueKey(
+            key_handle,
+            &mut pwr_name,
+            KEY_VALUE_PARTIAL_INFO_CLASS,
+            val_buf.cast::<c_void>(),
+            max_buf_len as u32,
+            &mut res_len,
+        )
+    };
+    if st_pwr >= 0 && (res_len as usize) >= 12 + size_of::<PowerProfilePair>() {
+        let hdr = unsafe { core::ptr::read_unaligned(val_buf.cast::<KeyValuePartialInfoHeader>()) };
+        if hdr.value_type == REG_BINARY_TYPE
+            && (hdr.data_length as usize) == size_of::<PowerProfilePair>()
+        {
+            let pair =
+                unsafe { core::ptr::read_unaligned(val_buf.add(12).cast::<PowerProfilePair>()) };
+            if pair.abi_version == ABI_VERSION && ENGINE.apply_profile_pair(&pair) >= 0 {
+                loaded_mask |= BOOT_CFG_POWER_LOADED;
+            }
+        }
+    }
+
+    if (loaded_mask & BOOT_CFG_POWER_LOADED) == 0 {
+        let mut auto_name = unicode_from_static_nul(VAL_AUTO_POWER_UTF16);
+        res_len = 0;
+        let st_auto = unsafe {
+            ZwQueryValueKey(
+                key_handle,
+                &mut auto_name,
+                KEY_VALUE_PARTIAL_INFO_CLASS,
+                val_buf.cast::<c_void>(),
+                max_buf_len as u32,
+                &mut res_len,
+            )
+        };
+        if st_auto >= 0 && res_len >= 16 {
+            let hdr =
+                unsafe { core::ptr::read_unaligned(val_buf.cast::<KeyValuePartialInfoHeader>()) };
+            if hdr.value_type == REG_DWORD_TYPE && hdr.data_length == 4 {
+                let flag = unsafe { core::ptr::read_unaligned(val_buf.add(12).cast::<u32>()) };
+                if flag == 1 {
+                    let (_, bounds) = ENGINE.units_and_bounds();
+                    let pair = compute_auto_power_profile(bounds, 28_000, true);
+                    if ENGINE.apply_profile_pair(&pair) >= 0 {
+                        loaded_mask |= BOOT_CFG_POWER_LOADED;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check `SteerRules` (REG_BINARY)
+    let mut rules_name = unicode_from_static_nul(VAL_STEER_RULES_UTF16);
+    res_len = 0;
+    let st_rules = unsafe {
+        ZwQueryValueKey(
+            key_handle,
+            &mut rules_name,
+            KEY_VALUE_PARTIAL_INFO_CLASS,
+            val_buf.cast::<c_void>(),
+            max_buf_len as u32,
+            &mut res_len,
+        )
+    };
+    if st_rules >= 0 && (res_len as usize) >= 12 + size_of::<SteerRuleTable>() {
+        let hdr = unsafe { core::ptr::read_unaligned(val_buf.cast::<KeyValuePartialInfoHeader>()) };
+        if hdr.value_type == REG_BINARY_TYPE
+            && (hdr.data_length as usize) == size_of::<SteerRuleTable>()
+        {
+            let tbl_ptr = unsafe {
+                ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED,
+                    size_of::<SteerRuleTable>() as u64,
+                    POOL_TAG_HYBRAPL,
+                ) as *mut SteerRuleTable
+            };
+            if !tbl_ptr.is_null() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        val_buf.add(12),
+                        tbl_ptr.cast::<u8>(),
+                        size_of::<SteerRuleTable>(),
+                    );
+                }
+                if steer::set_rules(unsafe { &*tbl_ptr }).is_ok() {
+                    loaded_mask |= BOOT_CFG_RULES_LOADED;
+                }
+                unsafe {
+                    ExFreePool(tbl_ptr.cast::<c_void>());
+                }
+            }
+        }
+    }
+
+    ENGINE
+        .boot_config_loaded
+        .store(loaded_mask, Ordering::Release);
+    if (loaded_mask & BOOT_CFG_POWER_LOADED) != 0 {
+        arm_ec_settle_guard();
+    }
+
+    unsafe {
+        ExFreePool(val_buf.cast::<c_void>());
+        let _ = ZwClose(key_handle);
+    }
+}
