@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy & Unit Tests (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting across all workspace crates
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (ABI, core, CLI)
+        run: cargo clippy -p hybrapl-abi -p hybrapl-core -p hybrapl-cli --all-targets -- -D warnings
+
+      - name: Run core & ABI unit tests
+        run: cargo test -p hybrapl-abi -p hybrapl-core
+
+      - name: Build release CLI
+        run: cargo build --release -p hybrapl-cli
