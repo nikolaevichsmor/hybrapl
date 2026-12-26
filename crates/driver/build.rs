@@ -2,14 +2,16 @@ fn main() -> Result<(), wdk_build::ConfigError> {
     // Configure WDK include/lib paths and kernel driver linker switches
     wdk_build::configure_wdk_binary_build()?;
 
-    // Compile SEH-guarded RDMSR/WRMSR helpers with strict kernel-mode flags (zero CRT / zero XMM)
+    // Compile SEH-guarded RDMSR/WRMSR helpers with strict kernel-mode flags (zero CRT / zero XMM).
+    // Use /Od (no leaf-frame elision) so MSVC always emits a 16-byte-aligned stack prolog in .pdata
+    // for __C_specific_handler / RtlUnwindEx when an unimplemented MSR raises #GP in Ring 0.
     println!("cargo:rerun-if-changed=src/seh_msr.c");
     cc::Build::new()
         .file("src/seh_msr.c")
+        .opt_level(0)
         .flag("/kernel")
         .flag("/GS-")
         .flag("/Zl")
-        .flag("/O2")
         .flag("/Oi")
         .warnings(false)
         .compile("hybrapl_seh_msr");

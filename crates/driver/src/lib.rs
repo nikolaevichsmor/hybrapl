@@ -73,7 +73,22 @@ static EC_SETTLE_TIMER: StaticKernelTimer = StaticKernelTimer {
 };
 static TIMER_READY: AtomicBool = AtomicBool::new(false);
 static TIMER_STOPPING: AtomicBool = AtomicBool::new(false);
-static SETTLE_STAGE: AtomicU32 = AtomicU32::new(0);
+static SETTLE_NEXT_STEP: AtomicU32 = AtomicU32::new(0);
+static SETTLE_MAX_STEPS: AtomicU32 = AtomicU32::new(0);
+
+/// Finite relative delays (100ns units) for post-event / post-boot MMIO settle checks:
+/// `+0.6s`, `+2.0s`, `+6.0s`, `+15.0s`, `+30.0s`, `+60.0s`, `+90.0s`, then `0.00%` idle.
+const SETTLE_DELAYS_100NS: [i64; 7] = [
+    -6_000_000,
+    -14_000_000,
+    -40_000_000,
+    -90_000_000,
+    -150_000_000,
+    -300_000_000,
+    -300_000_000,
+];
+const SHORT_SETTLE_STEPS: u32 = 4;
+const EXTENDED_SETTLE_STEPS: u32 = 7;
 
 static SUBKEY_PARAMETERS_UTF16: &[u16] = &[
     b'\\' as u16,
@@ -129,15 +144,21 @@ static VAL_STEER_RULES_UTF16: &[u16] = &[
     0,
 ];
 
-fn arm_ec_settle_guard() {
+fn arm_ec_settle_steps(requested_steps: u32) {
     if !ENGINE.rapl_enabled() || !TIMER_READY.load(Ordering::Acquire) {
         return;
     }
     let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
     if !TIMER_STOPPING.load(Ordering::Acquire) && TIMER_READY.load(Ordering::Acquire) {
-        SETTLE_STAGE.store(1, Ordering::Release);
+        let old_next = SETTLE_NEXT_STEP.load(Ordering::Relaxed);
+        let old_max = SETTLE_MAX_STEPS.load(Ordering::Relaxed);
+        let old_rem = old_max.saturating_sub(old_next);
+        let max_cap = SETTLE_DELAYS_100NS.len() as u32;
+        let new_max = requested_steps.max(1 + old_rem).min(max_cap);
+        SETTLE_NEXT_STEP.store(1, Ordering::Release);
+        SETTLE_MAX_STEPS.store(new_max, Ordering::Release);
         let due = LARGE_INTEGER {
-            QuadPart: -6_000_000, // +600 ms relative (100ns units)
+            QuadPart: SETTLE_DELAYS_100NS[0],
         };
         unsafe {
             let _ = KeSetTimer(
@@ -152,6 +173,14 @@ fn arm_ec_settle_guard() {
     }
 }
 
+pub(crate) fn arm_ec_settle_guard() {
+    arm_ec_settle_steps(SHORT_SETTLE_STEPS);
+}
+
+pub(crate) fn arm_ec_settle_extended() {
+    arm_ec_settle_steps(EXTENDED_SETTLE_STEPS);
+}
+
 unsafe extern "C" fn ec_settle_dpc_routine(
     _dpc: *mut KDPC,
     _deferred_context: *mut c_void,
@@ -164,19 +193,25 @@ unsafe extern "C" fn ec_settle_dpc_routine(
     ENGINE.reapply_active_for_settle();
 
     let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
-    if !TIMER_STOPPING.load(Ordering::Acquire)
-        && TIMER_READY.load(Ordering::Acquire)
-        && SETTLE_STAGE.swap(0, Ordering::AcqRel) == 1
-    {
-        let due = LARGE_INTEGER {
-            QuadPart: -14_000_000, // second check at +2000 ms total, then 0.00% idle forever
-        };
-        unsafe {
-            let _ = KeSetTimer(
-                EC_SETTLE_TIMER.timer.get().cast::<KTIMER>(),
-                due,
-                EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
-            );
+    if !TIMER_STOPPING.load(Ordering::Acquire) && TIMER_READY.load(Ordering::Acquire) {
+        let step = SETTLE_NEXT_STEP.load(Ordering::Relaxed) as usize;
+        let max_steps =
+            (SETTLE_MAX_STEPS.load(Ordering::Relaxed) as usize).min(SETTLE_DELAYS_100NS.len());
+        if step > 0 && step < max_steps {
+            SETTLE_NEXT_STEP.store((step + 1) as u32, Ordering::Release);
+            let due = LARGE_INTEGER {
+                QuadPart: SETTLE_DELAYS_100NS[step],
+            };
+            unsafe {
+                let _ = KeSetTimer(
+                    EC_SETTLE_TIMER.timer.get().cast::<KTIMER>(),
+                    due,
+                    EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
+                );
+            }
+        } else {
+            SETTLE_NEXT_STEP.store(0, Ordering::Release);
+            SETTLE_MAX_STEPS.store(0, Ordering::Release);
         }
     }
     unsafe {
@@ -245,7 +280,8 @@ pub unsafe extern "system" fn driver_entry(
     }
 
     TIMER_STOPPING.store(false, Ordering::Release);
-    SETTLE_STAGE.store(0, Ordering::Release);
+    SETTLE_NEXT_STEP.store(0, Ordering::Release);
+    SETTLE_MAX_STEPS.store(0, Ordering::Release);
     unsafe {
         KeInitializeSpinLock(EC_SETTLE_TIMER.lock.get());
         KeInitializeTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
@@ -377,7 +413,8 @@ unsafe extern "C" fn driver_unload(driver: *mut DRIVER_OBJECT) {
         let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
         TIMER_STOPPING.store(true, Ordering::SeqCst);
         TIMER_READY.store(false, Ordering::Release);
-        SETTLE_STAGE.store(0, Ordering::Release);
+        SETTLE_NEXT_STEP.store(0, Ordering::Release);
+        SETTLE_MAX_STEPS.store(0, Ordering::Release);
         unsafe {
             let _ = KeCancelTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
             KeReleaseSpinLock(EC_SETTLE_TIMER.lock.get(), irql);
@@ -529,7 +566,8 @@ unsafe extern "C" fn dispatch_device_control(
             } else {
                 if TIMER_READY.load(Ordering::Acquire) {
                     let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
-                    SETTLE_STAGE.store(0, Ordering::Release);
+                    SETTLE_NEXT_STEP.store(0, Ordering::Release);
+                    SETTLE_MAX_STEPS.store(0, Ordering::Release);
                     unsafe {
                         let _ = KeCancelTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
                         KeReleaseSpinLock(EC_SETTLE_TIMER.lock.get(), irql);
@@ -802,7 +840,7 @@ unsafe fn load_boot_registry_config(registry_path: PCUNICODE_STRING) {
         .boot_config_loaded
         .store(loaded_mask, Ordering::Release);
     if (loaded_mask & BOOT_CFG_POWER_LOADED) != 0 {
-        arm_ec_settle_guard();
+        arm_ec_settle_extended();
     }
 
     unsafe {

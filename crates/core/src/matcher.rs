@@ -322,6 +322,41 @@ fn matches_auto_bg_path_utf16(path_u16: &[u16], base_lower: &[u8]) -> bool {
             || contains_subslice(base_lower, b"agent"))
 }
 
+/// Returns `true` when `parsed` matches an Intel DTT / OEM thermal-power daemon
+/// or Windows desktop session startup process (`userinit.exe`, `explorer.exe`) that
+/// commonly overwrites `MMIO MCHBAR + 0x59A0` several seconds after `DriverEntry`.
+pub fn is_power_daemon_or_shell_trigger(parsed: &ParsedImagePath) -> bool {
+    if !parsed.valid {
+        return false;
+    }
+    let base = &parsed.base_lower[..(parsed.base_len as usize)];
+    const TRIGGERS: &[&[u8]] = &[
+        b"ipfsvc.exe",
+        b"ipf_helper.exe",
+        b"esif_uf.exe",
+        b"xtuservice.exe",
+        b"litssvc.exe",
+        b"ibmpmsvc.exe",
+        b"smartsense.exe",
+        b"dzservice.exe",
+        b"lenovovantageservice.exe",
+        b"asusoptimization.exe",
+        b"armourycrate.service.exe",
+        b"omencap.exe",
+        b"hpsystemeventutilityhost.exe",
+        b"userinit.exe",
+        b"explorer.exe",
+    ];
+    let mut i = 0;
+    while i < TRIGGERS.len() {
+        if base == TRIGGERS[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub const MAX_TRACKED_TREES: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
@@ -560,5 +595,16 @@ mod tests {
             tree.on_process_create(700, 100, dwm.as_slice(), &table),
             None
         );
+
+        let lits =
+            parse_utf16_image_path(to_utf16(r"\??\C:\Windows\System32\LITSSVC.exe").as_slice());
+        let ipf = parse_utf16_image_path(
+            to_utf16(r"\??\C:\Windows\System32\DriverStore\FileRepository\ipf\ipfsvc.exe")
+                .as_slice(),
+        );
+        let dwm_parsed = parse_utf16_image_path(dwm.as_slice());
+        assert!(is_power_daemon_or_shell_trigger(&lits));
+        assert!(is_power_daemon_or_shell_trigger(&ipf));
+        assert!(!is_power_daemon_or_shell_trigger(&dwm_parsed));
     }
 }

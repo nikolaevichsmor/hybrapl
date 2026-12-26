@@ -12,8 +12,8 @@ use hybrapl_abi::{
 };
 use hybrapl_core::cpu_model::{
     decode_mchbar_reg_with_mask, parse_acpi_mcfg_bus0_ecam, validate_pcu_mmio_window,
-    MCHBAR_PCU_PAGE_OFFSET, PCU_PAGE_PERF_STATUS_OFFSET, PCU_PAGE_RAPL_LIMIT_OFFSET,
-    PCU_PAGE_RAPL_UNIT_OFFSET,
+    ArchGeneration, MCHBAR_PCU_PAGE_OFFSET, PCU_PAGE_PERF_STATUS_OFFSET,
+    PCU_PAGE_RAPL_LIMIT_OFFSET, PCU_PAGE_RAPL_UNIT_OFFSET,
 };
 use hybrapl_core::rapl::{
     compute_effective_limits, decode_rapl_limit, decode_sku_bounds_with_fallback,
@@ -22,10 +22,11 @@ use hybrapl_core::rapl::{
 };
 use wdk_sys::ntddk::{
     ExAllocatePool2, ExFreePool, KeAcquireSpinLockRaiseToDpc, KeInitializeSpinLock,
-    KeReleaseSpinLock, MmMapIoSpaceEx, MmUnmapIoSpace,
+    KeReleaseSpinLock, MmMapIoSpace, MmMapIoSpaceEx, MmUnmapIoSpace,
 };
 use wdk_sys::{
-    KSPIN_LOCK, NTSTATUS, PAGE_NOCACHE, PAGE_READWRITE, PHYSICAL_ADDRESS, POOL_FLAG_NON_PAGED,
+    KSPIN_LOCK, NTSTATUS, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE, PHYSICAL_ADDRESS,
+    POOL_FLAG_NON_PAGED,
 };
 
 use crate::ffi::{
@@ -136,6 +137,26 @@ impl DualRaplEngine {
         }
     }
 
+    /// Returns the architectural Intel FSP default `MCHBAR` physical base for client generations
+    /// when VBS / Kernel DMA Protection blocks direct `MmMapIoSpaceEx` mapping of PCIe `ECAM`.
+    /// Must still pass `validate_pcu_mmio_window` (`+0x5938` vs `MSR 0x606`) before any write.
+    const fn default_fsp_mchbar_base(gen: ArchGeneration) -> Option<u64> {
+        match gen {
+            ArchGeneration::SkylakeToCometLake | ArchGeneration::IceLakeToRocketLake => {
+                Some(0x0000_0000_FED1_0000)
+            }
+            ArchGeneration::TigerLake
+            | ArchGeneration::AlderLake
+            | ArchGeneration::RaptorLake
+            | ArchGeneration::MeteorLake
+            | ArchGeneration::ArrowLake
+            | ArchGeneration::LunarLake
+            | ArchGeneration::PantherLake
+            | ArchGeneration::NovaLake => Some(0x0000_0000_FEDC_0000),
+            _ => None,
+        }
+    }
+
     /// Discovers `MCHBAR` physical address via `AuxKlibGetSystemFirmwareTable('ACPI', 'MCFG')`
     /// -> temporary 4 KiB mapping of `ECAM_Base` (`Bus 0, Dev 0, Func 0`) -> `+0x48`.
     unsafe fn probe_mchbar_via_acpi_mcfg(addr_mask: u64) -> Option<u64> {
@@ -185,9 +206,18 @@ impl DualRaplEngine {
         let phys = PHYSICAL_ADDRESS {
             QuadPart: ecam_base as i64,
         };
-        let va = unsafe {
-            MmMapIoSpaceEx(phys, 4096, (PAGE_READWRITE | PAGE_NOCACHE) as u32) as *const u8
+        let mut va = unsafe {
+            MmMapIoSpaceEx(phys, 4096, (PAGE_READONLY | PAGE_NOCACHE) as u32) as *const u8
         };
+        if va.is_null() {
+            va = unsafe {
+                MmMapIoSpaceEx(phys, 4096, (PAGE_READWRITE | PAGE_NOCACHE) as u32) as *const u8
+            };
+        }
+        if va.is_null() {
+            // MmNonCached == 0
+            va = unsafe { MmMapIoSpace(phys, 4096, 0) as *const u8 };
+        }
         if va.is_null() {
             return None;
         }
@@ -220,13 +250,18 @@ impl DualRaplEngine {
         self.ecore_mask.store(topo.ecore_mask, Ordering::Relaxed);
         self.has_dts.store(topo.has_dts, Ordering::Relaxed);
 
-        let mut caps = CAP_ECOQOS;
+        let mut base_caps = CAP_ECOQOS;
         if topo.ecore_mask != 0 && topo.pcore_mask != 0 {
-            caps |= CAP_HYBRID_PE;
+            base_caps |= CAP_HYBRID_PE;
         }
         if topo.is_genuine_intel {
-            caps |= CAP_INTEL_CPU;
+            base_caps |= CAP_INTEL_CPU;
         }
+        self.capabilities.store(base_caps, Ordering::Release);
+
+        let want_mchbar = topo.model_info.supports_client_mchbar_59a0;
+        let mchbar_mask = topo.model_info.mchbar_addr_mask;
+        let cpu_gen = topo.model_info.generation;
 
         if topo.is_guest_vm {
             // Guest VM simulation backend so VM verification exercises Dual-RAPL logic safely
@@ -252,7 +287,7 @@ impl DualRaplEngine {
             self.boot_msr_610.store(sim_msr, Ordering::Relaxed);
             self.boot_mmio_59a0.store(sim_mmio, Ordering::Relaxed);
             self.has_boot_snapshot.store(true, Ordering::Release);
-            caps |= CAP_SIMULATION;
+            self.capabilities.fetch_or(CAP_SIMULATION, Ordering::AcqRel);
         } else if topo.is_genuine_intel && topo.model_info.supports_msr_rapl {
             // Bare-metal supported Intel client CPU: guard every MSR probe via SEH (__try/__except)
             self.use_simulation.store(false, Ordering::Release);
@@ -265,25 +300,29 @@ impl DualRaplEngine {
                 self.raw_msr_614.store(u614, Ordering::Relaxed);
                 self.boot_msr_610.store(u610, Ordering::Relaxed);
                 self.msr_rapl_available.store(true, Ordering::Release);
-                caps |= CAP_MSR_RAPL;
+                self.capabilities.fetch_or(CAP_MSR_RAPL, Ordering::AcqRel);
 
-                if topo.model_info.supports_client_mchbar_59a0 {
-                    if let Some(mchbar_base) = unsafe {
-                        Self::probe_mchbar_via_acpi_mcfg(topo.model_info.mchbar_addr_mask)
-                    } {
+                if want_mchbar {
+                    let mchbar_opt = unsafe { Self::probe_mchbar_via_acpi_mcfg(mchbar_mask) }
+                        .or_else(|| Self::default_fsp_mchbar_base(cpu_gen));
+                    if let Some(mchbar_base) = mchbar_opt {
                         let pcu_phys = PHYSICAL_ADDRESS {
                             QuadPart: (mchbar_base + MCHBAR_PCU_PAGE_OFFSET) as i64,
                         };
-                        let pcu_va = unsafe {
+                        let mut pcu_va = unsafe {
                             MmMapIoSpaceEx(pcu_phys, 4096, (PAGE_READWRITE | PAGE_NOCACHE) as u32)
                         };
+                        if pcu_va.is_null() {
+                            // Fallback to classic MmMapIoSpace(MmNonCached == 0) when shared with ipf_cpu.sys
+                            pcu_va = unsafe { MmMapIoSpace(pcu_phys, 4096, 0) };
+                        }
                         if !pcu_va.is_null() {
                             let mmio_5938 = unsafe {
                                 read_volatile(
                                     (pcu_va as *const u8)
                                         .add(PCU_PAGE_RAPL_UNIT_OFFSET)
-                                        .cast::<u64>(),
-                                )
+                                        .cast::<u32>(),
+                                ) as u64
                             };
                             let mmio_59a0 = unsafe {
                                 read_volatile(
@@ -296,7 +335,7 @@ impl DualRaplEngine {
                                 self.mchbar_phys_base.store(mchbar_base, Ordering::Relaxed);
                                 self.pcu_page_va.store(pcu_va as u64, Ordering::Release);
                                 self.boot_mmio_59a0.store(mmio_59a0, Ordering::Relaxed);
-                                caps |= CAP_MMIO_RAPL;
+                                self.capabilities.fetch_or(CAP_MMIO_RAPL, Ordering::AcqRel);
                             } else {
                                 // Unmapped/unrecognized MMIO window: unmap and stay in safe MSR-only mode
                                 unsafe {
@@ -321,8 +360,6 @@ impl DualRaplEngine {
             self.raw_msr_614.store(0, Ordering::Relaxed);
             self.has_boot_snapshot.store(false, Ordering::Release);
         }
-
-        self.capabilities.store(caps, Ordering::Release);
     }
 
     pub fn rapl_enabled(&self) -> bool {
@@ -533,9 +570,9 @@ impl DualRaplEngine {
         }
     }
 
-    /// Re-verifies and re-asserts active Dual-RAPL limits from the delayed one-shot `KTIMER`
-    /// (`+600 ms` and `+2000 ms` after AC/DC transitions, sleep resume, or profile updates)
-    /// so asynchronous OEM EC / Intel DTT writes to `MMIO +0x59A0` cannot silently re-clamp the CPU.
+    /// Re-verifies and re-asserts active Dual-RAPL limits from the finite one-shot `KTIMER`
+    /// settle ladder after boot, OEM thermal-service startup, AC/DC transitions, sleep resume,
+    /// or profile updates so late `MMIO +0x59A0` writes cannot leave the CPU clamped.
     pub fn reapply_active_for_settle(&self) {
         if !self.rapl_enabled() {
             return;
@@ -543,22 +580,35 @@ impl DualRaplEngine {
         let irql = unsafe { KeAcquireSpinLockRaiseToDpc(self.policy_lock.get()) };
         let lim = self.load_active_limits_locked();
         if lim.enabled != 0 {
+            let (units, _) = self.units_and_bounds();
+            let (raw_msr, raw_mmio_opt, _, _) = self.read_raw_registers();
+            let target_pl1 = units.raw_to_mw(units.mw_to_raw(lim.pl1_mw));
+            let target_pl2 = units.raw_to_mw(units.mw_to_raw(lim.pl2_mw));
+
+            let dec_msr = decode_rapl_limit(raw_msr, units);
+            let msr_drifted = !dec_msr.locked
+                && (dec_msr.pl1_mw != target_pl1
+                    || dec_msr.pl2_mw != target_pl2
+                    || !dec_msr.pl1_enabled);
+
+            let mut mmio_drifted = false;
             if lim.sync_mmio != 0 {
-                let (units, _) = self.units_and_bounds();
-                let (_, raw_mmio_opt, _, _) = self.read_raw_registers();
                 if let Some(raw_mmio) = raw_mmio_opt {
                     let dec = decode_rapl_limit(raw_mmio, units);
-                    if !dec.locked {
-                        let target_pl1 = units.raw_to_mw(units.mw_to_raw(lim.pl1_mw));
-                        let target_pl2 = units.raw_to_mw(units.mw_to_raw(lim.pl2_mw));
-                        if dec.pl1_mw != target_pl1 || dec.pl2_mw != target_pl2 || !dec.pl1_enabled
-                        {
-                            self.ec_clamps_repaired.fetch_add(1, Ordering::Relaxed);
-                        }
+                    if !dec.locked
+                        && (dec.pl1_mw != target_pl1
+                            || dec.pl2_mw != target_pl2
+                            || !dec.pl1_enabled)
+                    {
+                        mmio_drifted = true;
+                        self.ec_clamps_repaired.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
-            let _ = self.write_limits_internal_locked(&lim);
+
+            if msr_drifted || mmio_drifted {
+                let _ = self.write_limits_internal_locked(&lim);
+            }
         }
         unsafe {
             KeReleaseSpinLock(self.policy_lock.get(), irql);

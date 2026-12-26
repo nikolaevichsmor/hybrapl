@@ -11,7 +11,9 @@ use hybrapl_abi::{
     SteerRuleTable, ABI_VERSION, MAX_STEER_RULES, RULE_ECOQOS, RULE_PIN_ECORES_ALWAYS,
     RULE_PIN_ECORES_DC, STEER_GLOBAL_AUTO_BG_HEURISTICS,
 };
-use hybrapl_core::matcher::{parse_utf16_image_path, InheritPidTable};
+use hybrapl_core::matcher::{
+    is_power_daemon_or_shell_trigger, parse_utf16_image_path, InheritPidTable,
+};
 use wdk_sys::ntddk::{
     ExAllocatePool2, ExFreePool, IoAllocateWorkItem, IoFreeWorkItem, IoQueueWorkItem,
     KeAcquireSpinLockRaiseToDpc, KeDelayExecutionThread, KeInitializeSpinLock, KeReleaseSpinLock,
@@ -221,6 +223,12 @@ unsafe extern "C" fn on_process_notify(
     // Parse UTF-16 path (PagedPool) into a stack-only NonPaged summary at PASSIVE_LEVEL
     // BEFORE raising IRQL to DISPATCH_LEVEL via KeAcquireSpinLockRaiseToDpc.
     let parsed = parse_utf16_image_path(path_slice);
+
+    // Re-arm the finite post-boot / OEM settle ladder when late-starting thermal/power
+    // daemons (e.g. ipfsvc.exe, LITSSVC.exe) or desktop login (explorer.exe) spawn.
+    if is_power_daemon_or_shell_trigger(&parsed) {
+        crate::arm_ec_settle_extended();
+    }
 
     // Fast O(1) NonPaged spinlock match (< 200 ns, zero heap allocation, zero PagedPool touch)
     let matched_flags = {
