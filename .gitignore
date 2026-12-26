@@ -1,0 +1,22 @@
+/target/
+**/*.rs.bk
+
+# Signing certificates, private keys, catalogs, and crash dumps
+*.cer
+*.pfx
+*.pvk
+*.spc
+*.cat
+*.pdb
+*.etl
+*.dmp
+*.jks
+*.keystore
+
+# Local user config & benchmark JSON runs
+/hybrapl.toml
+/*.json
+.env
+local.properties
+*.local.toml
+*.local.ps1

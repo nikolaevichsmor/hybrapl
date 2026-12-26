@@ -1,0 +1,9 @@
+[package]
+name = "hybrapl-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Ring-3 / Ring-0 IOCTL types for hybrapl"
+
+[lib]
+path = "src/lib.rs"
