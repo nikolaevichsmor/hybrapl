@@ -1,0 +1,9 @@
+[package]
+name = "hybrapl-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "No-std Intel RAPL bitfield math, MCFG parser, and process path matcher"
+
+[dependencies]
+hybrapl-abi = { path = "../abi" }

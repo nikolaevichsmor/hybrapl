@@ -1,9 +1,11 @@
 [workspace]
 members = [
     "crates/abi",
+    "crates/core",
 ]
 default-members = [
     "crates/abi",
+    "crates/core",
 ]
 resolver = "2"
 
