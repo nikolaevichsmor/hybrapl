@@ -16,7 +16,6 @@ const PL1_ENABLE_BIT: u64 = 1 << 15;
 const PL1_CLAMP_BIT: u64 = 1 << 16;
 const PL1_TAU_SHIFT: u64 = 17;
 const PL1_TAU_MASK: u64 = 0x7F << PL1_TAU_SHIFT; // bits 23:17
-const LOW_LOCK_BIT: u64 = 1 << 31;
 
 const PL2_SHIFT: u64 = 32;
 const PL2_ENABLE_BIT: u64 = 1 << 47;
@@ -157,7 +156,8 @@ pub const fn decode_rapl_limit(raw: u64, units: RaplUnits) -> DecodedRaplLimit {
     let pl1_raw = (raw & PL_VALUE_MASK) as u16;
     let pl2_raw = ((raw >> PL2_SHIFT) & PL_VALUE_MASK) as u16;
     let tau_raw = ((raw >> PL1_TAU_SHIFT) & 0x7F) as u8;
-    let locked = (raw & (HIGH_LOCK_BIT | LOW_LOCK_BIT)) != 0;
+    // Per Intel SDM & Linux intel_rapl, PACKAGE_RAPL_LIMIT lock is bit 63 (bit 31 is reserved).
+    let locked = (raw & HIGH_LOCK_BIT) != 0;
 
     DecodedRaplLimit {
         pl1_mw: units.raw_to_mw(pl1_raw),
@@ -172,14 +172,32 @@ pub const fn decode_rapl_limit(raw: u64, units: RaplUnits) -> DecodedRaplLimit {
 }
 
 /// Decodes `MSR_PKG_POWER_INFO` (`0x614`) and normalizes zero/bogus firmware fields
-/// into safe Ring-0 enforcement bounds.
-pub const fn decode_sku_bounds(raw_614: u64, units: RaplUnits) -> SkuPowerBounds {
+/// into safe Ring-0 enforcement bounds. If `MSR 0x614` leaves `TDP == 0`, falls back
+/// to the factory `boot_msr_610` PL1 (so 65W/125W desktops are never throttled down to 15W).
+pub const fn decode_sku_bounds_with_fallback(
+    raw_614: u64,
+    boot_msr_610: u64,
+    units: RaplUnits,
+) -> SkuPowerBounds {
     let tdp_raw = (raw_614 & PL_VALUE_MASK) as u16;
     let min_raw = ((raw_614 >> 16) & PL_VALUE_MASK) as u16;
     let max_raw = ((raw_614 >> 32) & PL_VALUE_MASK) as u16;
 
+    let boot_pl1_mw = if boot_msr_610 != 0 {
+        let dec = decode_rapl_limit(boot_msr_610, units);
+        if dec.pl1_enabled && dec.pl1_mw >= HARD_FLOOR_PL_MW && dec.pl1_mw <= HARD_CEILING_PL_MW {
+            dec.pl1_mw
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let tdp_mw = if tdp_raw > 0 {
         units.raw_to_mw(tdp_raw)
+    } else if boot_pl1_mw > 0 {
+        boot_pl1_mw
     } else {
         15_000
     };
@@ -225,6 +243,11 @@ pub const fn decode_sku_bounds(raw_614: u64, units: RaplUnits) -> SkuPowerBounds
     }
 }
 
+/// Decodes `MSR_PKG_POWER_INFO` (`0x614`) without a boot `MSR 0x610` fallback.
+pub const fn decode_sku_bounds(raw_614: u64, units: RaplUnits) -> SkuPowerBounds {
+    decode_sku_bounds_with_fallback(raw_614, 0, units)
+}
+
 /// Computes effective hardware PL1 and PL2 enforced by Intel's PCU:
 /// `min(MSR, MMIO)` across enabled limits (`0` if neither is enabled).
 pub const fn compute_effective_limits(
@@ -263,10 +286,9 @@ pub const fn compute_effective_limits(
 /// Read-modify-write encoder for `MSR 0x610` and `MMIO MCHBAR + 0x59A0`.
 ///
 /// Guarantees:
-/// - Refuses mutation if `LOCK` (`bit 31` or `bit 63`) is already set.
-/// - Never sets `bit 31` or `bit 63`.
+/// - Refuses mutation if `PKG_PWR_LIM_LOCK` (`bit 63`) is already set.
+/// - Never sets `bit 63` (and preserves reserved bit 31 and `PL2_CLAMP` from `prev_raw`).
 /// - Enforces `bounds.min_mw <= pl1_mw <= pl2_mw <= bounds.max_mw`.
-/// - Preserves all reserved bits and `PL2_CLAMP` from `prev_raw`.
 pub fn encode_rapl_limit_rmw(
     prev_raw: u64,
     pl1_mw: u32,
@@ -275,7 +297,7 @@ pub fn encode_rapl_limit_rmw(
     units: RaplUnits,
     bounds: SkuPowerBounds,
 ) -> Result<u64, RaplEncodeError> {
-    if (prev_raw & (HIGH_LOCK_BIT | LOW_LOCK_BIT)) != 0 {
+    if (prev_raw & HIGH_LOCK_BIT) != 0 {
         return Err(RaplEncodeError::RegisterLocked);
     }
     if pl1_mw < bounds.min_mw {
@@ -298,7 +320,7 @@ pub fn encode_rapl_limit_rmw(
     let pl2_raw = units.mw_to_raw(pl2_mw) as u64;
     let tau_raw = units.ms_to_raw_tau(tau_ms) as u64;
 
-    let preserved = prev_raw & !MUTABLE_FIELD_MASK & !(HIGH_LOCK_BIT | LOW_LOCK_BIT);
+    let preserved = prev_raw & !MUTABLE_FIELD_MASK & !HIGH_LOCK_BIT;
     let updated = preserved
         | (pl1_raw & PL_VALUE_MASK)
         | PL1_ENABLE_BIT
@@ -307,7 +329,7 @@ pub fn encode_rapl_limit_rmw(
         | ((pl2_raw & PL_VALUE_MASK) << PL2_SHIFT)
         | PL2_ENABLE_BIT;
 
-    debug_assert_eq!(updated & (HIGH_LOCK_BIT | LOW_LOCK_BIT), 0);
+    debug_assert_eq!(updated & HIGH_LOCK_BIT, 0);
     Ok(updated)
 }
 
@@ -340,7 +362,8 @@ const fn clamp_u32(val: u32, lo: u32, hi: u32) -> u32 {
 /// Computes an automatic AC/DC `PowerProfilePair` from silicon `MSR_PKG_POWER_INFO (0x614)`
 /// bounds using pure integer arithmetic:
 /// - **DC (Battery):** `PL1 = min(1.00 * TDP, 28 W)`, `PL2 = min(1.65 * DC_PL1, 45 W, SKU_Max)`
-/// - **AC (Charger):** `PL1 = min(1.85 * TDP, SKU_Max)`, `PL2 = min(3.00 * TDP, SKU_Max)`
+/// - **AC (Mobile <= 55 W TDP):** `PL1 = min(1.85 * TDP, SKU_Max)`, `PL2 = min(3.00 * TDP, SKU_Max)`
+/// - **AC (Desktop >= 65 W TDP):** `PL1 = min(1.25 * TDP, SKU_Max)`, `PL2 = min(2.05 * TDP, SKU_Max)`
 pub const fn compute_auto_power_profile(
     bounds: SkuPowerBounds,
     tau_ms: u32,
@@ -359,9 +382,14 @@ pub const fn compute_auto_power_profile(
     };
     let dc_pl2 = clamp_u32(dc_pl2_raw, dc_pl1, dc_pl2_cap);
 
-    let ac_pl1_raw = round_500mw((tdp as u64) * 185 / 100);
+    let (ac_pl1_num, ac_pl2_num) = if tdp >= 65_000 {
+        (125u64, 205u64)
+    } else {
+        (185u64, 300u64)
+    };
+    let ac_pl1_raw = round_500mw((tdp as u64) * ac_pl1_num / 100);
     let ac_pl1 = clamp_u32(ac_pl1_raw, tdp, bounds.max_mw);
-    let ac_pl2_raw = round_500mw((tdp as u64) * 300 / 100);
+    let ac_pl2_raw = round_500mw((tdp as u64) * ac_pl2_num / 100);
     let ac_pl2 = clamp_u32(ac_pl2_raw, ac_pl1, bounds.max_mw);
 
     let sync = if sync_mmio { 1 } else { 0 };
@@ -428,11 +456,13 @@ mod tests {
             Err(RaplEncodeError::Pl1BelowSafetyFloor { .. })
         ));
 
-        // Reserved bit 50 in prev_raw must be preserved, lock bits must remain 0
-        let prev = 1u64 << 50;
+        // Reserved bit 50 and bit 31 in prev_raw must be preserved (bit 31 is not a Package lock),
+        // and lock bit 63 must remain 0
+        let prev = (1u64 << 50) | (1u64 << 31);
         let encoded = encode_rapl_limit_rmw(prev, 25_000, 45_000, 28_000, u, bounds).unwrap();
         assert_ne!(encoded & (1u64 << 50), 0);
-        assert_eq!(encoded & (HIGH_LOCK_BIT | LOW_LOCK_BIT), 0);
+        assert_ne!(encoded & (1u64 << 31), 0);
+        assert_eq!(encoded & HIGH_LOCK_BIT, 0);
 
         let dec = decode_rapl_limit(encoded, u);
         assert_eq!(dec.pl1_mw, 25_000);
@@ -490,5 +520,36 @@ mod tests {
         );
         assert_eq!((h45.dc.pl1_mw, h45.dc.pl2_mw), (28_000, 45_000));
         assert_eq!((h45.ac.pl1_mw, h45.ac.pl2_mw), (83_500, 115_000));
+
+        // 125W Desktop K-series (e.g. i9-14900K / Ultra 9 285K): moderate AC PL1=156.5W, PL2=256W <= 350W cap
+        let k125 = compute_auto_power_profile(
+            SkuPowerBounds {
+                tdp_mw: 125_000,
+                min_mw: 5_000,
+                max_mw: 350_000,
+            },
+            28_000,
+            true,
+        );
+        assert_eq!((k125.ac.pl1_mw, k125.ac.pl2_mw), (156_500, 256_500));
+
+        // Zero MSR 0x614 falls back to boot MSR 0x610 PL1 instead of throttling a desktop to 15W
+        let u = standard_units();
+        let boot_125w = encode_rapl_limit_rmw(
+            0,
+            125_000,
+            253_000,
+            28_000,
+            u,
+            SkuPowerBounds {
+                tdp_mw: 125_000,
+                min_mw: 5_000,
+                max_mw: 350_000,
+            },
+        )
+        .unwrap();
+        let fb = decode_sku_bounds_with_fallback(0, boot_125w, u);
+        assert_eq!(fb.tdp_mw, 125_000);
+        assert_eq!(fb.max_mw, 350_000);
     }
 }

@@ -55,13 +55,37 @@ pub fn make_steer_rule(name: &str, flags: u8) -> Option<SteerRule> {
     })
 }
 
-/// Extracts the basename from a UTF-16 Windows NT image path
-/// (e.g. `\??\C:\Program Files\BOINC\boinc.exe`) and matches it against `table`
-/// with **zero heap allocation**.
-pub fn match_utf16_image_path(path_utf16: &[u16], table: &SteerRuleTable) -> Option<u8> {
-    let count = (table.rule_count as usize).min(MAX_STEER_RULES);
-    if count == 0 || path_utf16.is_empty() {
-        return None;
+/// Stack-allocated, NonPaged representation of a Windows NT UTF-16 image path.
+///
+/// Computed at `PASSIVE_LEVEL` before acquiring any `DISPATCH_LEVEL` spinlock so
+/// kernel callbacks never touch `PagedPool` `PS_CREATE_NOTIFY_INFO.ImageFileName`
+/// at elevated IRQL.
+#[derive(Clone, Copy, Debug)]
+pub struct ParsedImagePath {
+    pub base_lower: [u8; 64],
+    pub base_len: u8,
+    pub fnv1a_hash: u64,
+    pub auto_bg_match: bool,
+    pub valid: bool,
+}
+
+impl ParsedImagePath {
+    pub const fn empty() -> Self {
+        Self {
+            base_lower: [0u8; 64],
+            base_len: 0,
+            fnv1a_hash: 0,
+            auto_bg_match: false,
+            valid: false,
+        }
+    }
+}
+
+/// Parses a UTF-16 Windows NT image path into a stack-only `ParsedImagePath`
+/// with **zero heap allocation**. Safe to call at `PASSIVE_LEVEL` on `PagedPool` buffers.
+pub fn parse_utf16_image_path(path_utf16: &[u16]) -> ParsedImagePath {
+    if path_utf16.is_empty() {
+        return ParsedImagePath::empty();
     }
 
     // Trim trailing NULs if present
@@ -70,7 +94,7 @@ pub fn match_utf16_image_path(path_utf16: &[u16], table: &SteerRuleTable) -> Opt
         end -= 1;
     }
     if end == 0 {
-        return None;
+        return ParsedImagePath::empty();
     }
 
     // Find last '\' or '/'
@@ -84,37 +108,52 @@ pub fn match_utf16_image_path(path_utf16: &[u16], table: &SteerRuleTable) -> Opt
     }
 
     let base_u16 = &path_utf16[start..end];
-    if base_u16.is_empty() {
-        return None;
+    if base_u16.is_empty() || base_u16.len() > 64 {
+        return ParsedImagePath::empty();
     }
 
-    // Extract lowercase ASCII basename (up to 64 chars for heuristic check; <= 32 for exact rules)
-    let mut lower_buf = [0u8; 64];
-    if base_u16.len() > lower_buf.len() {
-        return None;
-    }
-
+    let mut base_lower = [0u8; 64];
     let mut hash = FNV1A_64_OFFSET;
     for (idx, &unit) in base_u16.iter().enumerate() {
         if unit > 0x7F {
-            return None;
+            return ParsedImagePath::empty();
         }
         let lb = ascii_lower(unit as u8);
-        lower_buf[idx] = lb;
+        base_lower[idx] = lb;
         if idx < MAX_RULE_NAME_BYTES {
             hash ^= lb as u64;
             hash = hash.wrapping_mul(FNV1A_64_PRIME);
         }
     }
     let len = base_u16.len();
+    let base_slice = &base_lower[..len];
+    let auto_bg_match = !is_protected_system_or_dev_basename(base_slice)
+        && (matches_auto_bg_basename(base_slice)
+            || matches_auto_bg_path_utf16(&path_utf16[..end], base_slice));
 
-    if len <= MAX_RULE_NAME_BYTES {
+    ParsedImagePath {
+        base_lower,
+        base_len: len as u8,
+        fnv1a_hash: hash,
+        auto_bg_match,
+        valid: true,
+    }
+}
+
+/// Evaluates a pre-parsed stack `ParsedImagePath` against `table` (safe at `DISPATCH_LEVEL`).
+pub fn match_parsed_image_path(parsed: &ParsedImagePath, table: &SteerRuleTable) -> Option<u8> {
+    let count = (table.rule_count as usize).min(MAX_STEER_RULES);
+    if !parsed.valid {
+        return None;
+    }
+    let len = parsed.base_len as usize;
+    if len <= MAX_RULE_NAME_BYTES && count > 0 {
         let mut i = 0;
         while i < count {
             let r = &table.rules[i];
-            if r.fnv1a_hash == hash
+            if r.fnv1a_hash == parsed.fnv1a_hash
                 && (r.name_len as usize) == len
-                && r.name_lower[..len] == lower_buf[..len]
+                && r.name_lower[..len] == parsed.base_lower[..len]
             {
                 return Some(r.flags);
             }
@@ -122,22 +161,24 @@ pub fn match_utf16_image_path(path_utf16: &[u16], table: &SteerRuleTable) -> Opt
         }
     }
 
-    if (table.global_flags & STEER_GLOBAL_AUTO_BG_HEURISTICS) != 0 {
-        let base_lower = &lower_buf[..len];
-        if !is_protected_system_or_dev_basename(base_lower)
-            && (matches_auto_bg_basename(base_lower)
-                || matches_auto_bg_path_utf16(&path_utf16[..end], base_lower))
-        {
-            let f = if table.auto_bg_flags != 0 {
-                table.auto_bg_flags
-            } else {
-                RULE_ECOQOS | RULE_PIN_ECORES_DC | RULE_INHERIT_CHILDREN
-            };
-            return Some(f);
-        }
+    if (table.global_flags & STEER_GLOBAL_AUTO_BG_HEURISTICS) != 0 && parsed.auto_bg_match {
+        let f = if table.auto_bg_flags != 0 {
+            table.auto_bg_flags
+        } else {
+            RULE_ECOQOS | RULE_PIN_ECORES_DC | RULE_INHERIT_CHILDREN
+        };
+        return Some(f);
     }
 
     None
+}
+
+/// Extracts the basename from a UTF-16 Windows NT image path
+/// (e.g. `\??\C:\Program Files\BOINC\boinc.exe`) and matches it against `table`
+/// with **zero heap allocation**.
+pub fn match_utf16_image_path(path_utf16: &[u16], table: &SteerRuleTable) -> Option<u8> {
+    let parsed = parse_utf16_image_path(path_utf16);
+    match_parsed_image_path(&parsed, table)
 }
 
 /// Evaluates an executable basename (e.g. from `CreateToolhelp32Snapshot` in Ring 3)
@@ -356,16 +397,16 @@ impl InheritPidTable {
         }
     }
 
-    /// Evaluates a newly created process `(pid, parent_pid, image_path_utf16)` and
-    /// records `pid` in the inheritance table if matched with `RULE_INHERIT_CHILDREN`.
-    pub fn on_process_create(
+    /// Evaluates a pre-parsed `ParsedImagePath` (safe under a `DISPATCH_LEVEL` spinlock)
+    /// and records `pid` in the inheritance table if matched with `RULE_INHERIT_CHILDREN`.
+    pub fn on_process_create_parsed(
         &mut self,
         pid: usize,
         parent_pid: usize,
-        image_path_utf16: &[u16],
+        parsed: &ParsedImagePath,
         rules: &SteerRuleTable,
     ) -> Option<u8> {
-        let direct = match_utf16_image_path(image_path_utf16, rules);
+        let direct = match_parsed_image_path(parsed, rules);
         if let Some(d) = direct {
             if (d & RULE_EXEMPT) != 0 {
                 return None;
@@ -384,6 +425,19 @@ impl InheritPidTable {
             }
         }
         effective
+    }
+
+    /// Evaluates a newly created process `(pid, parent_pid, image_path_utf16)` and
+    /// records `pid` in the inheritance table if matched with `RULE_INHERIT_CHILDREN`.
+    pub fn on_process_create(
+        &mut self,
+        pid: usize,
+        parent_pid: usize,
+        image_path_utf16: &[u16],
+        rules: &SteerRuleTable,
+    ) -> Option<u8> {
+        let parsed = parse_utf16_image_path(image_path_utf16);
+        self.on_process_create_parsed(pid, parent_pid, &parsed, rules)
     }
 }
 

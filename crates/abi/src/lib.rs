@@ -110,7 +110,7 @@ pub const MAX_STEER_RULES: usize = 64;
 
 // Hard safety bounds enforced in Ring 0 even if SKU MSR reports wider values
 pub const HARD_FLOOR_PL_MW: u32 = 5_000; // 5.0 W minimum to prevent CPU brownout/freeze
-pub const HARD_CEILING_PL_MW: u32 = 250_000; // 250.0 W absolute sanity cap
+pub const HARD_CEILING_PL_MW: u32 = 350_000; // 350.0 W absolute sanity cap (covers 253W+ K-series SKUs)
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
