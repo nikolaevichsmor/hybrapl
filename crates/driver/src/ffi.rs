@@ -66,6 +66,43 @@ pub const GUID_ACDC_POWER_SOURCE_CONST: GUID = GUID {
     Data4: [0xA6, 0xBD, 0xFF, 0x34, 0xFF, 0x51, 0x65, 0x48],
 };
 
+/// `GUID_CONSOLE_DISPLAY_STATE` = `{6FE69556-704A-47A0-8F24-C28D936FDA47}` (from WDK `wdm.h`)
+/// Callback Value (`u32`): `0 = Off`, `1 = On` (resume from Modern Standby S0ix), `2 = Dimmed`.
+pub const GUID_CONSOLE_DISPLAY_STATE_CONST: GUID = GUID {
+    Data1: 0x6FE6_9556,
+    Data2: 0x704A,
+    Data3: 0x47A0,
+    Data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+};
+
+/// `PO_CB_SYSTEM_STATE_LOCK` (from WDK `wdm.h`): `Argument2 == 1` signals resume to S0 from S3/S4.
+pub const PO_CB_SYSTEM_STATE_LOCK: usize = 3;
+
+/// `\Callback\PowerState\0` UTF-16 literal for `ExCreateCallback` / `ExRegisterCallback`.
+pub const CALLBACK_POWER_STATE_UTF16: &[u16] = &[
+    b'\\' as u16,
+    b'C' as u16,
+    b'a' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    b'b' as u16,
+    b'a' as u16,
+    b'c' as u16,
+    b'k' as u16,
+    b'\\' as u16,
+    b'P' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'S' as u16,
+    b't' as u16,
+    b'a' as u16,
+    b't' as u16,
+    b'e' as u16,
+    0,
+];
+
 /// Custom device class GUID for `WdmlibIoCreateDeviceSecure`: `{9B6E4A21-7C18-4D95-A4F1-38E2C19059A0}`
 pub const GUID_DEVCLASS_HYBRAPL: GUID = GUID {
     Data1: 0x9B6E_4A21,
@@ -74,33 +111,7 @@ pub const GUID_DEVCLASS_HYBRAPL: GUID = GUID {
     Data4: [0xA4, 0xF1, 0x38, 0xE2, 0xC1, 0x90, 0x59, 0xA0],
 };
 
-/// `SDDL_DEVOBJ_SYS_ALL_ADM_ALL` = `"D:P(A;;GA;;;SY)(A;;GA;;;BA)"`
-pub const SDDL_SYS_ALL_ADM_ALL_UTF16: &[u16] = &[
-    b'D' as u16,
-    b':' as u16,
-    b'P' as u16,
-    b'(' as u16,
-    b'A' as u16,
-    b';' as u16,
-    b';' as u16,
-    b'G' as u16,
-    b'A' as u16,
-    b';' as u16,
-    b';' as u16,
-    b';' as u16,
-    b'S' as u16,
-    b'Y' as u16,
-    b')' as u16,
-    b'(' as u16,
-    b'A' as u16,
-    b';' as u16,
-    b';' as u16,
-    b'G' as u16,
-    b'A' as u16,
-    b')' as u16,
-];
-
-/// Exact `"D:P(A;;GA;;;SY)(A;;GA;;;BA)\0"` UTF-16 literal
+/// Exact `"D:P(A;;GA;;;SY)(A;;GA;;;BA)\0"` UTF-16 literal (`SDDL_DEVOBJ_SYS_ALL_ADM_ALL`)
 pub const SDDL_ADMIN_ONLY_UTF16: &[u16] = &[
     b'D' as u16,
     b':' as u16,
@@ -175,6 +186,12 @@ extern "system" {
         AccessMode: i8,
         Handle: *mut HANDLE,
     ) -> NTSTATUS;
+}
+
+extern "C" {
+    // Compiled from src/seh_msr.c via MSVC SEH (__try / __except)
+    pub fn hybrapl_safe_rdmsr(msr: u32, out_val: *mut u64) -> u8;
+    pub fn hybrapl_safe_wrmsr(msr: u32, val: u64) -> u8;
 }
 
 /// Initializes a `UNICODE_STRING` over a static NUL-terminated `&'static [u16]` slice.

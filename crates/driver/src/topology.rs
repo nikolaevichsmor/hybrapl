@@ -7,8 +7,7 @@ use hybrapl_core::cpu_model::{
     classify_cpuid_1a, decode_intel_cpuid_eax, CpuModelInfo, HybridCoreType,
 };
 use wdk_sys::ntddk::{
-    KeQueryActiveProcessorCountEx, KeRevertToUserGroupAffinityThread,
-    KeSetSystemGroupAffinityThread,
+    KeQueryGroupAffinity, KeRevertToUserGroupAffinityThread, KeSetSystemGroupAffinityThread,
 };
 use wdk_sys::GROUP_AFFINITY;
 
@@ -16,6 +15,7 @@ use wdk_sys::GROUP_AFFINITY;
 pub struct TopologyInfo {
     pub is_genuine_intel: bool,
     pub is_guest_vm: bool,
+    pub has_dts: bool,
     pub max_basic_leaf: u32,
     pub model_info: CpuModelInfo,
     pub active_lp_count: u32,
@@ -66,17 +66,24 @@ pub fn discover_cpu_topology() -> TopologyInfo {
     let leaf1 = __cpuid(1);
     let model_info = decode_intel_cpuid_eax(leaf1.eax, is_genuine_intel);
     let is_guest_vm = detect_guest_vm();
+    // CPUID leaf 6 EAX[0]: Digital Thermal Sensor (IA32_THERM_STATUS MSR 0x19C)
+    let has_dts = max_basic_leaf >= 6 && (__cpuid(6).eax & 1) != 0;
 
-    let active_lp_count = unsafe { KeQueryActiveProcessorCountEx(0) };
-    let count_g0 = active_lp_count.min(64);
+    // Query the exact Group 0 active processor affinity mask (handles sparse masks safely)
+    let g0_mask = unsafe { KeQueryGroupAffinity(0) };
+    let active_lp_count = g0_mask.count_ones();
 
     let mut pcore_mask = 0u64;
     let mut ecore_mask = 0u64;
 
-    if is_genuine_intel && max_basic_leaf >= 0x1A {
-        for lp in 0..count_g0 {
+    if is_genuine_intel && max_basic_leaf >= 0x1A && g0_mask != 0 {
+        for lp in 0..64u32 {
+            let bit = 1u64 << lp;
+            if (g0_mask & bit) == 0 {
+                continue;
+            }
             let mut target_aff = GROUP_AFFINITY {
-                Mask: 1u64 << lp,
+                Mask: bit,
                 Group: 0,
                 Reserved: [0; 3],
             };
@@ -94,8 +101,8 @@ pub fn discover_cpu_topology() -> TopologyInfo {
             }
 
             match classify_cpuid_1a(leaf1a.eax) {
-                HybridCoreType::Performance => pcore_mask |= 1u64 << lp,
-                HybridCoreType::Efficiency => ecore_mask |= 1u64 << lp,
+                HybridCoreType::Performance => pcore_mask |= bit,
+                HybridCoreType::Efficiency => ecore_mask |= bit,
                 HybridCoreType::Unknown(_) => {}
             }
         }
@@ -104,21 +111,27 @@ pub fn discover_cpu_topology() -> TopologyInfo {
     // If non-hybrid (ecore_mask == 0 or pcore_mask == 0):
     // - In a Guest VM with >= 2 vCPUs, synthesize a split P/E mask (lower half P, upper half E)
     //   so VM testing exercises both EcoQoS AND real kernel ProcessAffinityMask isolation.
-    // - On non-hybrid physical hardware (e.g. 6th-11th Gen Intel or AMD), set pcore_mask to all
-    //   cores and ecore_mask = 0 so the steerer cleanly degrades to EcoQoS-only mode.
+    // - On non-hybrid physical hardware (e.g. 6th-11th Gen Intel, Xeon, or AMD), set pcore_mask
+    //   to all active Group 0 logical processors and ecore_mask = 0 (clean EcoQoS-only mode).
     if pcore_mask == 0 || ecore_mask == 0 {
-        let all_mask = if count_g0 >= 64 {
-            u64::MAX
-        } else if count_g0 == 0 {
-            1
-        } else {
-            (1u64 << count_g0) - 1
-        };
+        let all_mask = if g0_mask != 0 { g0_mask } else { 1 };
 
-        if is_guest_vm && count_g0 >= 2 {
-            let split = count_g0 / 2;
-            pcore_mask = (1u64 << split) - 1;
-            ecore_mask = all_mask & !pcore_mask;
+        if is_guest_vm && active_lp_count >= 2 {
+            let half = active_lp_count / 2;
+            let mut assigned = 0u32;
+            pcore_mask = 0;
+            ecore_mask = 0;
+            for lp in 0..64u32 {
+                let bit = 1u64 << lp;
+                if (all_mask & bit) != 0 {
+                    if assigned < half {
+                        pcore_mask |= bit;
+                    } else {
+                        ecore_mask |= bit;
+                    }
+                    assigned += 1;
+                }
+            }
         } else {
             pcore_mask = all_mask;
             ecore_mask = 0;
@@ -128,6 +141,7 @@ pub fn discover_cpu_topology() -> TopologyInfo {
     TopologyInfo {
         is_genuine_intel,
         is_guest_vm,
+        has_dts,
         max_basic_leaf,
         model_info,
         active_lp_count,

@@ -284,6 +284,7 @@ dependencies = [
 name = "hybrapl-driver"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "hybrapl-abi",
  "hybrapl-core",
  "wdk",

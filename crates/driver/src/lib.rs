@@ -25,22 +25,26 @@ use hybrapl_abi::{
 use hybrapl_core::rapl::compute_auto_power_profile;
 use wdk_alloc::WdkAllocator;
 use wdk_sys::ntddk::{
-    ExAllocatePool2, ExFreePool, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink,
-    IofCompleteRequest, KeCancelTimer, KeFlushQueuedDpcs, KeInitializeDpc, KeInitializeTimer,
-    KeSetTimer, PoRegisterPowerSettingCallback, PoUnregisterPowerSettingCallback, ZwClose,
-    ZwOpenKey, ZwQueryValueKey,
+    ExAllocatePool2, ExCreateCallback, ExFreePool, ExRegisterCallback, ExUnregisterCallback,
+    IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest,
+    KeAcquireSpinLockRaiseToDpc, KeCancelTimer, KeFlushQueuedDpcs, KeInitializeDpc,
+    KeInitializeSpinLock, KeInitializeTimer, KeReleaseSpinLock, KeSetTimer, ObfDereferenceObject,
+    PoRegisterPowerSettingCallback, PoUnregisterPowerSettingCallback, ZwClose, ZwOpenKey,
+    ZwQueryValueKey,
 };
 use wdk_sys::{
     DEVICE_OBJECT, DO_BUFFERED_IO, DO_DEVICE_INITIALIZING, DRIVER_OBJECT, GUID, HANDLE, IRP,
-    IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, KDPC, KTIMER, LARGE_INTEGER, NTSTATUS,
-    OBJECT_ATTRIBUTES, PCUNICODE_STRING, PDEVICE_OBJECT, POOL_FLAG_NON_PAGED, UNICODE_STRING,
+    IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, KDPC, KSPIN_LOCK, KTIMER, LARGE_INTEGER,
+    NTSTATUS, OBJECT_ATTRIBUTES, PCALLBACK_OBJECT, PCUNICODE_STRING, PDEVICE_OBJECT,
+    POOL_FLAG_NON_PAGED, UNICODE_STRING,
 };
 
 use crate::ffi::{
     unicode_from_static_nul, KeyValuePartialInfoHeader, RawObjectAttributes,
-    WdmlibIoCreateDeviceSecure, GUID_ACDC_POWER_SOURCE_CONST, GUID_DEVCLASS_HYBRAPL,
-    KEY_READ_ACCESS, KEY_VALUE_PARTIAL_INFO_CLASS, OBJ_CASE_INSENSITIVE_FLAG,
-    OBJ_KERNEL_HANDLE_FLAG, POOL_TAG_HYBRAPL, REG_BINARY_TYPE, REG_DWORD_TYPE,
+    WdmlibIoCreateDeviceSecure, CALLBACK_POWER_STATE_UTF16, GUID_ACDC_POWER_SOURCE_CONST,
+    GUID_CONSOLE_DISPLAY_STATE_CONST, GUID_DEVCLASS_HYBRAPL, KEY_READ_ACCESS,
+    KEY_VALUE_PARTIAL_INFO_CLASS, OBJ_CASE_INSENSITIVE_FLAG, OBJ_KERNEL_HANDLE_FLAG,
+    POOL_TAG_HYBRAPL, PO_CB_SYSTEM_STATE_LOCK, REG_BINARY_TYPE, REG_DWORD_TYPE,
     SDDL_ADMIN_ONLY_UTF16,
 };
 use crate::hw::DualRaplEngine;
@@ -50,8 +54,12 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 
 pub static ENGINE: DualRaplEngine = DualRaplEngine::new();
 static POWER_CB_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static DISPLAY_CB_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static POWER_STATE_CB_OBJ: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static POWER_STATE_CB_REG: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 struct StaticKernelTimer {
+    lock: UnsafeCell<KSPIN_LOCK>,
     timer: UnsafeCell<MaybeUninit<KTIMER>>,
     dpc: UnsafeCell<MaybeUninit<KDPC>>,
 }
@@ -59,6 +67,7 @@ struct StaticKernelTimer {
 unsafe impl Sync for StaticKernelTimer {}
 
 static EC_SETTLE_TIMER: StaticKernelTimer = StaticKernelTimer {
+    lock: UnsafeCell::new(0),
     timer: UnsafeCell::new(MaybeUninit::uninit()),
     dpc: UnsafeCell::new(MaybeUninit::uninit()),
 };
@@ -121,19 +130,25 @@ static VAL_STEER_RULES_UTF16: &[u16] = &[
 ];
 
 fn arm_ec_settle_guard() {
-    if TIMER_STOPPING.load(Ordering::Acquire) || !TIMER_READY.load(Ordering::Acquire) {
+    if !ENGINE.rapl_enabled() || !TIMER_READY.load(Ordering::Acquire) {
         return;
     }
-    SETTLE_STAGE.store(1, Ordering::Release);
-    let due = LARGE_INTEGER {
-        QuadPart: -6_000_000, // +600 ms relative (100ns units)
-    };
+    let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
+    if !TIMER_STOPPING.load(Ordering::Acquire) && TIMER_READY.load(Ordering::Acquire) {
+        SETTLE_STAGE.store(1, Ordering::Release);
+        let due = LARGE_INTEGER {
+            QuadPart: -6_000_000, // +600 ms relative (100ns units)
+        };
+        unsafe {
+            let _ = KeSetTimer(
+                EC_SETTLE_TIMER.timer.get().cast::<KTIMER>(),
+                due,
+                EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
+            );
+        }
+    }
     unsafe {
-        let _ = KeSetTimer(
-            EC_SETTLE_TIMER.timer.get().cast::<KTIMER>(),
-            due,
-            EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
-        );
+        KeReleaseSpinLock(EC_SETTLE_TIMER.lock.get(), irql);
     }
 }
 
@@ -148,7 +163,11 @@ unsafe extern "C" fn ec_settle_dpc_routine(
     }
     ENGINE.reapply_active_for_settle();
 
-    if SETTLE_STAGE.swap(0, Ordering::AcqRel) == 1 && !TIMER_STOPPING.load(Ordering::Acquire) {
+    let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
+    if !TIMER_STOPPING.load(Ordering::Acquire)
+        && TIMER_READY.load(Ordering::Acquire)
+        && SETTLE_STAGE.swap(0, Ordering::AcqRel) == 1
+    {
         let due = LARGE_INTEGER {
             QuadPart: -14_000_000, // second check at +2000 ms total, then 0.00% idle forever
         };
@@ -159,6 +178,9 @@ unsafe extern "C" fn ec_settle_dpc_routine(
                 EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
             );
         }
+    }
+    unsafe {
+        KeReleaseSpinLock(EC_SETTLE_TIMER.lock.get(), irql);
     }
 }
 
@@ -205,7 +227,6 @@ pub unsafe extern "system" fn driver_entry(
 
     unsafe {
         (*device_obj).Flags |= DO_BUFFERED_IO;
-        (*device_obj).Flags &= !DO_DEVICE_INITIALIZING;
     }
 
     let topo = topology::discover_cpu_topology();
@@ -226,6 +247,7 @@ pub unsafe extern "system" fn driver_entry(
     TIMER_STOPPING.store(false, Ordering::Release);
     SETTLE_STAGE.store(0, Ordering::Release);
     unsafe {
+        KeInitializeSpinLock(EC_SETTLE_TIMER.lock.get());
         KeInitializeTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
         KeInitializeDpc(
             EC_SETTLE_TIMER.dpc.get().cast::<KDPC>(),
@@ -250,6 +272,26 @@ pub unsafe extern "system" fn driver_entry(
         ENGINE.mark_acdc_callback_registered();
     }
 
+    // Subscribe to Modern Standby (S0ix) display-on transitions so EC clamps after wake are lifted
+    let mut disp_handle: *mut c_void = null_mut();
+    let disp_st = unsafe {
+        PoRegisterPowerSettingCallback(
+            device_obj,
+            &GUID_CONSOLE_DISPLAY_STATE_CONST,
+            Some(on_display_state_callback),
+            null_mut(),
+            &mut disp_handle,
+        )
+    };
+    if disp_st >= 0 && !disp_handle.is_null() {
+        DISPLAY_CB_HANDLE.store(disp_handle, Ordering::Release);
+    }
+
+    // Subscribe to classic S3/S4 sleep resume via \Callback\PowerState
+    unsafe {
+        register_sleep_resume_callback();
+    }
+
     unsafe {
         load_boot_registry_config(registry_path);
     }
@@ -259,14 +301,49 @@ pub unsafe extern "system" fn driver_entry(
     driver.MajorFunction[IRP_MJ_CLOSE as usize] = Some(dispatch_create_close);
     driver.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] = Some(dispatch_device_control);
 
+    unsafe {
+        (*device_obj).Flags &= !DO_DEVICE_INITIALIZING;
+    }
+
     STATUS_SUCCESS_NT
 }
 
-unsafe extern "C" fn driver_unload(driver: *mut DRIVER_OBJECT) {
-    TIMER_STOPPING.store(true, Ordering::SeqCst);
+unsafe fn register_sleep_resume_callback() {
+    let mut cb_name = unicode_from_static_nul(CALLBACK_POWER_STATE_UTF16);
+    let mut oa = RawObjectAttributes {
+        length: size_of::<RawObjectAttributes>() as u32,
+        _pad0: 0,
+        root_directory: null_mut(),
+        object_name: &mut cb_name,
+        attributes: OBJ_CASE_INSENSITIVE_FLAG | OBJ_KERNEL_HANDLE_FLAG,
+        _pad1: 0,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    let mut cb_obj: PCALLBACK_OBJECT = null_mut();
+    let st = unsafe {
+        ExCreateCallback(
+            &mut cb_obj,
+            (&mut oa as *mut RawObjectAttributes).cast::<OBJECT_ATTRIBUTES>(),
+            0, // do not create, open existing \Callback\PowerState
+            1, // AllowMultipleCallbacks
+        )
+    };
+    if st >= 0 && !cb_obj.is_null() {
+        let reg = unsafe { ExRegisterCallback(cb_obj, Some(on_power_state_callback), null_mut()) };
+        if !reg.is_null() {
+            POWER_STATE_CB_OBJ.store(cb_obj.cast::<c_void>(), Ordering::Release);
+            POWER_STATE_CB_REG.store(reg, Ordering::Release);
+        } else {
+            unsafe {
+                ObfDereferenceObject(cb_obj.cast::<c_void>());
+            }
+        }
+    }
+}
 
-    // Unregister power callback before cancelling the timer so it cannot re-arm SETTLE_TIMER,
-    // then flush queued DPCs across all CPUs to avoid bugcheck 0xCE on module unload.
+unsafe extern "C" fn driver_unload(driver: *mut DRIVER_OBJECT) {
+    // 1. Unregister all power & sleep callbacks first so none of them can re-arm SETTLE_TIMER
     let pwr = POWER_CB_HANDLE.swap(null_mut(), Ordering::AcqRel);
     if !pwr.is_null() {
         unsafe {
@@ -274,11 +351,42 @@ unsafe extern "C" fn driver_unload(driver: *mut DRIVER_OBJECT) {
         }
     }
 
-    if TIMER_READY.swap(false, Ordering::AcqRel) {
+    let disp = DISPLAY_CB_HANDLE.swap(null_mut(), Ordering::AcqRel);
+    if !disp.is_null() {
         unsafe {
+            let _ = PoUnregisterPowerSettingCallback(disp);
+        }
+    }
+
+    let ps_reg = POWER_STATE_CB_REG.swap(null_mut(), Ordering::AcqRel);
+    if !ps_reg.is_null() {
+        unsafe {
+            ExUnregisterCallback(ps_reg);
+        }
+    }
+    let ps_obj = POWER_STATE_CB_OBJ.swap(null_mut(), Ordering::AcqRel);
+    if !ps_obj.is_null() {
+        unsafe {
+            ObfDereferenceObject(ps_obj);
+        }
+    }
+
+    // 2. Atomically stop and cancel the timer under EC_SETTLE_TIMER.lock so ec_settle_dpc_routine
+    //    can never re-arm it after KeCancelTimer, then drain all queued DPCs across all CPUs.
+    if TIMER_READY.load(Ordering::Acquire) {
+        let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
+        TIMER_STOPPING.store(true, Ordering::SeqCst);
+        TIMER_READY.store(false, Ordering::Release);
+        SETTLE_STAGE.store(0, Ordering::Release);
+        unsafe {
+            let _ = KeCancelTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
+            KeReleaseSpinLock(EC_SETTLE_TIMER.lock.get(), irql);
+            KeFlushQueuedDpcs();
             let _ = KeCancelTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
             KeFlushQueuedDpcs();
         }
+    } else {
+        TIMER_STOPPING.store(true, Ordering::SeqCst);
     }
 
     unsafe {
@@ -309,6 +417,35 @@ unsafe extern "C" fn on_acdc_power_callback(
         arm_ec_settle_guard();
     }
     STATUS_SUCCESS_NT
+}
+
+unsafe extern "C" fn on_display_state_callback(
+    setting_guid: *const GUID,
+    value: *mut c_void,
+    value_length: u32,
+    _context: *mut c_void,
+) -> NTSTATUS {
+    if !setting_guid.is_null() && !value.is_null() && value_length >= 4 {
+        let display_state = unsafe { *(value as *const u32) };
+        // 1 == Display On (covers Modern Standby S0ix wake when AC/DC source did not change)
+        if display_state == 1 {
+            ENGINE.reapply_active_for_settle();
+            arm_ec_settle_guard();
+        }
+    }
+    STATUS_SUCCESS_NT
+}
+
+unsafe extern "C" fn on_power_state_callback(
+    _context: *mut c_void,
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+) {
+    // PO_CB_SYSTEM_STATE_LOCK (3) with Argument2 == 1 signals resume to S0 from S3/S4 sleep
+    if (arg1 as usize) == PO_CB_SYSTEM_STATE_LOCK && (arg2 as usize) == 1 {
+        ENGINE.reapply_active_for_settle();
+        arm_ec_settle_guard();
+    }
 }
 
 unsafe extern "C" fn dispatch_create_close(_device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
@@ -390,10 +527,12 @@ unsafe extern "C" fn dispatch_device_control(
             if out_len < size_of::<HybRaplStatus>() || sys_buf.is_null() {
                 status = STATUS_BUFFER_TOO_SMALL_NT;
             } else {
-                SETTLE_STAGE.store(0, Ordering::Release);
                 if TIMER_READY.load(Ordering::Acquire) {
+                    let irql = unsafe { KeAcquireSpinLockRaiseToDpc(EC_SETTLE_TIMER.lock.get()) };
+                    SETTLE_STAGE.store(0, Ordering::Release);
                     unsafe {
                         let _ = KeCancelTimer(EC_SETTLE_TIMER.timer.get().cast::<KTIMER>());
+                        KeReleaseSpinLock(EC_SETTLE_TIMER.lock.get(), irql);
                     }
                 }
                 ENGINE.restore_boot_snapshot();
