@@ -1,0 +1,65 @@
+# hybrapl configuration — copy to hybrapl.toml and apply with:
+#   hybrapl apply --persist
+
+[power]
+# "auto" computes AC/DC limits from silicon TDP (MSR 0x614):
+#   DC (Battery) : PL1 = min(1.00 * TDP, 28 W), PL2 = min(1.65 * DC_PL1, 45 W)
+#   AC (Charger) : PL1 = min(1.85 * TDP, SKU_Max), PL2 = min(3.00 * TDP, SKU_Max)
+# Set mode = "manual" to enforce explicit ac_watts / dc_watts below.
+mode = "auto"
+ac_watts = "28/45"
+dc_watts = "15/25"
+tau_secs = 28
+sync_mmio = true
+
+[steerer]
+# Catch *updater*, *update.exe*, *telemetry*, *crashpad*, *crashhandler* processes automatically
+auto_bg_heuristics = true
+# Also steer matching processes that are already running when `hybrapl apply` runs
+apply_existing = true
+
+# Background services, indexers, telemetry, and updaters kept on E-cores + EcoQoS at all times:
+always_ecores = [
+    "TiWorker.exe",
+    "MoUsoCoreWorker.exe",
+    "CompatTelRunner.exe",
+    "SearchIndexer.exe",
+    "SearchProtocolHost.exe",
+    "SearchFilterHost.exe",
+    "GoogleUpdate.exe",
+    "MicrosoftEdgeUpdate.exe",
+    "BraveSoftwareUpdate.exe",
+    "OneDriveStandaloneUpdater.exe",
+    "AdobeARM.exe",
+    "Widgets.exe",
+    "PhoneExperienceHost.exe",
+    "GameBarPresenceWriter.exe",
+    "boinc.exe",
+    "boincmgr.exe",
+]
+
+# Tray apps & launchers pinned to E-cores on DC battery (+ child WebView/Electron trees),
+# and left on EcoQoS without hard core pinning when on AC power:
+dc_ecores = [
+    "Discord.exe",
+    "Telegram.exe",
+    "OneDrive.exe",
+    "Spotify.exe",
+    "Teams.exe",
+    "ms-teams.exe",
+    "Slack.exe",
+    "steamwebhelper.exe",
+    "EpicWebHelper.exe",
+    "Battle.net.exe",
+    "WhatsApp.exe",
+]
+
+# Never steer these processes (overrides auto_bg_heuristics and parent inheritance):
+exempt = [
+    "explorer.exe",
+    "dwm.exe",
+    "audiodg.exe",
+    "Code.exe",
+    "cargo.exe",
+    "rustc.exe",
+]

@@ -1,0 +1,14 @@
+[package]
+name = "hybrapl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line client and benchmark tool for hybrapl.sys"
+
+[[bin]]
+name = "hybrapl"
+path = "src/main.rs"
+
+[dependencies]
+hybrapl-abi = { path = "../abi" }
+hybrapl-core = { path = "../core" }

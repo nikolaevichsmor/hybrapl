@@ -3,10 +3,12 @@ members = [
     "crates/abi",
     "crates/core",
     "crates/driver",
+    "crates/cli",
 ]
 default-members = [
     "crates/abi",
     "crates/core",
+    "crates/cli",
 ]
 resolver = "2"
 
