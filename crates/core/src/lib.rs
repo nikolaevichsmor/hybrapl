@@ -7,4 +7,5 @@
 //! do not emit SSE/XMM instructions without saving extended processor state.
 
 pub mod cpu_model;
+pub mod matcher;
 pub mod rapl;
